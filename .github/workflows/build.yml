@@ -1,0 +1,107 @@
+name: Build Azahar FastInterp core for EmulatorJS
+
+# Builds the upstream Azahar 2127.1 libretro core (which contains FastInterp,
+# the fast interpreter for JIT-less environments) as an EmulatorJS
+# azahar-thread-wasm.data package, using EmulatorJS/build's build.sh.
+#
+# Why: the EmulatorJS-pinned Azahar core (2.0.3) has no Dynarmic JIT on
+# WebAssembly (impossible in the WASM sandbox) and falls back to the slow
+# legacy DynCom interpreter (~15 FPS on Safari). FastInterp replaces DynCom
+# when the CPU JIT is disabled/unavailable.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      azahar_ref:
+        description: "Azahar ref to build (tag or branch of azahar-emu/azahar)"
+        required: true
+        default: "2127.1"
+
+env:
+  AZAHAR_REF: ${{ inputs.azahar_ref || '2127.1' }}
+  EMSDK_VERSION: "3.1.74"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq wget curl p7zip-full binutils-mips-linux-gnu \
+            build-essential pkgconf python3 git zip libsdl2-dev
+
+      - name: Set up Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+
+      - name: Clone EmulatorJS build scripts
+        run: git clone --depth 1 https://github.com/EmulatorJS/build.git ejs-build
+
+      - name: Install our single-core cores.json
+        run: cp cores.json ejs-build/cores.json
+
+      # build.sh clones the core repo itself with --depth 1 (default branch
+      # only), which cannot check out the 2127.1 tag. Pre-clone the exact ref
+      # into the location build.sh expects; it skips cloning when the
+      # directory already exists. cores.json intentionally has no "branch"
+      # field, so build.sh will not try to check out anything else.
+      - name: Pre-clone Azahar at the pinned ref
+        run: |
+          mkdir -p ejs-build/compile
+          git clone --branch "$AZAHAR_REF" --depth 1 --recursive \
+            https://github.com/azahar-emu/azahar.git ejs-build/compile/azahar
+          git -C ejs-build/compile/azahar log --oneline -1
+          ls ejs-build/compile/azahar/src/core/arm/fastinterp/
+
+      - name: Build the azahar core
+        working-directory: ejs-build
+        run: bash build.sh --core=azahar
+
+      - name: Verify FastInterp made it into the wasm
+        if: always()
+        run: |
+          set +e
+          mkdir -p verify && cd verify
+          7z x -y ../ejs-build/output/azahar-thread-wasm.data >/dev/null
+          ls -la
+          echo "--- string counts in azahar_libretro.wasm ---"
+          for pat in FastInterp fastinterp ARM_FastInterp "Dynarmic not available" citra_use_fastinterp citra_use_cpu_jit; do
+            printf '%s: ' "$pat"
+            grep -a -o "$pat" azahar_libretro.wasm | wc -l
+          done
+
+      - name: Upload built core
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: azahar-fastinterp-core
+          path: |
+            ejs-build/output/azahar.zip
+            ejs-build/output/azahar-thread-wasm.data
+          retention-days: 90
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: ejs-build/output/logs/
+          retention-days: 30
