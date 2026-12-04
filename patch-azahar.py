@@ -65,6 +65,14 @@ Patches:
    a loaded game. The transient allocations reach ~1.5GB for a real
    game and the page is killed by iOS at the moment the game starts.
    Returning 0 makes the frontend skip savestate setup entirely.
+   (Kept, but note: run #15/r14 showed the on-device spike unchanged
+   to the byte, so this frontend apparently does not call it at load;
+   it remains a real allocation bomb for any frontend that does.)
+10. Heap checkpoints (diagnostic, temporary). Log the WASM heap size
+    and busy-wait ~900ms at load milestones (libretro entry, System::
+    Init stages, AppLoader::Load, first frames) so the frontend's
+    heap sampler records one plateau per stage and the exported
+    diagnostics pinpoint where the ~1.5GB growth happens.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -283,6 +291,124 @@ SS_SIZE_INSERT = """size_t retro_serialize_size() {
 """
 SS_SIZE_MARKER = "    // SaveStateBuffer() serializes the entire system into a growing"
 
+# 10. Heap checkpoints (diagnostic, Emscripten only). Patch 9 did not
+# change the on-device spike (r13 and r14 peaks are byte-identical), so
+# the ~1.5GB one-step heap growth at game start is elsewhere. These
+# checkpoints log the WASM heap size at load milestones and busy-wait
+# ~900ms each, so the frontend's heap sampler records a plateau per
+# stage and the exported diagnostics show exactly between which two
+# stages the heap explodes. Remove once the culprit is found.
+HEAPCHK_CORE_HELPER_ANCHOR = """System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
+                                  Frontend::EmuWindow* secondary_window) {"""
+HEAPCHK_CORE_HELPER_INSERT = """#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/heap.h>
+static void HeapCheckpoint(const char* heapchk_label) {
+    LOG_CRITICAL(Core, "HEAPCHK {} heap={}MB", heapchk_label,
+                 static_cast<unsigned>(emscripten_get_heap_size() / 1048576));
+    const double heapchk_start = emscripten_get_now();
+    while (emscripten_get_now() - heapchk_start < 900.0) {
+    }
+}
+#else
+static void HeapCheckpoint(const char*) {}
+#endif
+
+System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
+                                  Frontend::EmuWindow* secondary_window) {"""
+HEAPCHK_CORE_HELPER_MARKER = "static void HeapCheckpoint(const char* heapchk_label)"
+
+HEAPCHK_C2A_ANCHOR = "    memory = std::make_unique<Memory::MemorySystem>(*this);"
+HEAPCHK_C2A_INSERT = """    memory = std::make_unique<Memory::MemorySystem>(*this);
+    HeapCheckpoint("C2a-after-memory");"""
+HEAPCHK_C2A_MARKER = 'HeapCheckpoint("C2a-after-memory")'
+
+HEAPCHK_C2B_ANCHOR = "    kernel->SetCPUs(cpu_cores);"
+HEAPCHK_C2B_INSERT = """    kernel->SetCPUs(cpu_cores);
+    HeapCheckpoint("C2b-after-cpu-cores");"""
+HEAPCHK_C2B_MARKER = 'HeapCheckpoint("C2b-after-cpu-cores")'
+
+HEAPCHK_C2C_ANCHOR = "    custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);"
+HEAPCHK_C2C_INSERT = """    custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
+    HeapCheckpoint("C2c-after-services");"""
+HEAPCHK_C2C_MARKER = 'HeapCheckpoint("C2c-after-services")'
+
+HEAPCHK_C2D_ANCHOR = "    auto plg_ldr = Service::PLGLDR::GetService(*this);"
+HEAPCHK_C2D_INSERT = """    HeapCheckpoint("C2d-after-gpu");
+    auto plg_ldr = Service::PLGLDR::GetService(*this);"""
+HEAPCHK_C2D_MARKER = 'HeapCheckpoint("C2d-after-gpu")'
+
+HEAPCHK_C2_ANCHOR = "    kernel->UpdateCPUAndMemoryState(program_id, app_mem_mode, app_n3ds_hw_capabilities);"
+HEAPCHK_C2_INSERT = """    HeapCheckpoint("C2-after-init");
+    kernel->UpdateCPUAndMemoryState(program_id, app_mem_mode, app_n3ds_hw_capabilities);"""
+HEAPCHK_C2_MARKER = 'HeapCheckpoint("C2-after-init")'
+
+HEAPCHK_C3_ANCHOR = "    const Loader::ResultStatus load_result{app_loader->Load(process)};"
+HEAPCHK_C3_INSERT = """    const Loader::ResultStatus load_result{app_loader->Load(process)};
+    HeapCheckpoint("C3-after-apploader-load");"""
+HEAPCHK_C3_MARKER = 'HeapCheckpoint("C3-after-apploader-load")'
+
+HEAPCHK_LR_HELPER_ANCHOR = "static bool do_load_game();"
+HEAPCHK_LR_HELPER_INSERT = """#ifdef __EMSCRIPTEN__
+#include <cstdio>
+#include <emscripten.h>
+#include <emscripten/heap.h>
+static void HeapCheckpointLR(const char* heapchk_label) {
+    char heapchk_msg[96];
+    std::snprintf(heapchk_msg, sizeof(heapchk_msg), "%s heap=%uMB", heapchk_label,
+                  static_cast<unsigned>(emscripten_get_heap_size() / 1048576));
+    LibRetro::DisplayMessage(heapchk_msg);
+    const double heapchk_start = emscripten_get_now();
+    while (emscripten_get_now() - heapchk_start < 900.0) {
+    }
+}
+#endif
+
+static bool do_load_game();"""
+HEAPCHK_LR_HELPER_MARKER = "static void HeapCheckpointLR(const char* heapchk_label)"
+
+HEAPCHK_C0_ANCHOR = """bool retro_load_game(const struct retro_game_info* info) {
+    LOG_INFO(Frontend, "Starting Azahar RetroArch game...");"""
+HEAPCHK_C0_INSERT = """bool retro_load_game(const struct retro_game_info* info) {
+    LOG_INFO(Frontend, "Starting Azahar RetroArch game...");
+#ifdef __EMSCRIPTEN__
+    HeapCheckpointLR("C0-load-game-entry");
+#endif"""
+HEAPCHK_C0_MARKER = 'HeapCheckpointLR("C0-load-game-entry")'
+
+HEAPCHK_C1_ANCHOR = "static bool do_load_game() {"
+HEAPCHK_C1_INSERT = """static bool do_load_game() {
+#ifdef __EMSCRIPTEN__
+    HeapCheckpointLR("C1-do-load-game-entry");
+#endif"""
+HEAPCHK_C1_MARKER = 'HeapCheckpointLR("C1-do-load-game-entry")'
+
+HEAPCHK_C4_ANCHOR = "    setup_memory_maps();"
+HEAPCHK_C4_INSERT = """    setup_memory_maps();
+#ifdef __EMSCRIPTEN__
+    HeapCheckpointLR("C4-do-load-game-exit");
+#endif"""
+HEAPCHK_C4_MARKER = 'HeapCheckpointLR("C4-do-load-game-exit")'
+
+HEAPCHK_C5_ANCHOR = """        emu_instance->game_loaded = do_load_game();
+    }
+#endif"""
+HEAPCHK_C5_INSERT = """        emu_instance->game_loaded = do_load_game();
+    }
+#endif
+#ifdef __EMSCRIPTEN__
+    {
+        static int heapchk_frame = 0;
+        ++heapchk_frame;
+        if (heapchk_frame == 2) {
+            HeapCheckpointLR("C5-run-frame2");
+        } else if (heapchk_frame == 30) {
+            HeapCheckpointLR("C6-run-frame30");
+        }
+    }
+#endif"""
+HEAPCHK_C5_MARKER = 'HeapCheckpointLR("C5-run-frame2")'
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -342,6 +468,31 @@ def main() -> int:
                     PT_CLEAR_MARKER, "page table sparse Clear()") and ok
     ok = patch_file(libretro_cpp, SS_SIZE_ANCHOR, SS_SIZE_INSERT,
                     SS_SIZE_MARKER, "serialize_size unsupported on Emscripten") and ok
+    core_cpp = root / "src" / "core" / "core.cpp"
+    ok = patch_file(core_cpp, HEAPCHK_CORE_HELPER_ANCHOR, HEAPCHK_CORE_HELPER_INSERT,
+                    HEAPCHK_CORE_HELPER_MARKER, "heap checkpoint helper (core)") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C2A_ANCHOR, HEAPCHK_C2A_INSERT,
+                    HEAPCHK_C2A_MARKER, "heap checkpoint C2a after memory") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C2B_ANCHOR, HEAPCHK_C2B_INSERT,
+                    HEAPCHK_C2B_MARKER, "heap checkpoint C2b after cpu cores") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C2C_ANCHOR, HEAPCHK_C2C_INSERT,
+                    HEAPCHK_C2C_MARKER, "heap checkpoint C2c after services") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C2D_ANCHOR, HEAPCHK_C2D_INSERT,
+                    HEAPCHK_C2D_MARKER, "heap checkpoint C2d after gpu") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C2_ANCHOR, HEAPCHK_C2_INSERT,
+                    HEAPCHK_C2_MARKER, "heap checkpoint C2 after init") and ok
+    ok = patch_file(core_cpp, HEAPCHK_C3_ANCHOR, HEAPCHK_C3_INSERT,
+                    HEAPCHK_C3_MARKER, "heap checkpoint C3 after apploader load") and ok
+    ok = patch_file(libretro_cpp, HEAPCHK_LR_HELPER_ANCHOR, HEAPCHK_LR_HELPER_INSERT,
+                    HEAPCHK_LR_HELPER_MARKER, "heap checkpoint helper (libretro)") and ok
+    ok = patch_file(libretro_cpp, HEAPCHK_C0_ANCHOR, HEAPCHK_C0_INSERT,
+                    HEAPCHK_C0_MARKER, "heap checkpoint C0 load game entry") and ok
+    ok = patch_file(libretro_cpp, HEAPCHK_C1_ANCHOR, HEAPCHK_C1_INSERT,
+                    HEAPCHK_C1_MARKER, "heap checkpoint C1 do_load_game entry") and ok
+    ok = patch_file(libretro_cpp, HEAPCHK_C4_ANCHOR, HEAPCHK_C4_INSERT,
+                    HEAPCHK_C4_MARKER, "heap checkpoint C4 do_load_game exit") and ok
+    ok = patch_file(libretro_cpp, HEAPCHK_C5_ANCHOR, HEAPCHK_C5_INSERT,
+                    HEAPCHK_C5_MARKER, "heap checkpoints C5/C6 frames") and ok
     return 0 if ok else 1
 
 
