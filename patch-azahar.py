@@ -414,14 +414,89 @@ HEAPCHK_C5_INSERT = """        emu_instance->game_loaded = do_load_game();
     {
         static int heapchk_frame = 0;
         ++heapchk_frame;
-        if (heapchk_frame == 2) {
-            HeapCheckpointLR("C5-run-frame2");
-        } else if (heapchk_frame == 30) {
-            HeapCheckpointLR("C6-run-frame30");
+        if (heapchk_frame == 1) {
+            HeapCheckpointLR("C5-run-frame1");
+        } else if (heapchk_frame == 2) {
+            HeapCheckpointLR("C6-run-frame2");
+        } else if (heapchk_frame == 5) {
+            HeapCheckpointLR("C7-run-frame5");
         }
     }
 #endif"""
-HEAPCHK_C5_MARKER = 'HeapCheckpointLR("C5-run-frame2")'
+HEAPCHK_C5_MARKER = 'HeapCheckpointLR("C5-run-frame1")'
+
+# 11. Heap beacons inside GPU construction (diagnostic, temporary).
+# The patch-10 beacons localized the +~537MB growth to the window
+# between "after services" (884MB) and "after GPU" (1421MB), i.e.
+# VideoCore::GPU construction. These beacons bracket PicaCore and
+# RendererSoftware construction to narrow it further.
+HEAPCHK_PICA_HELPER_ANCHOR = """PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
+    : memory{memory_}, debug_context{std::move(debug_context_)},
+      geometry_pipeline{regs.internal, gs_unit, gs_setup},
+      shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())} {
+    InitializeRegs();"""
+HEAPCHK_PICA_HELPER_INSERT = """#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/heap.h>
+static void HeapBeaconPica(const char* heapchk_label) {
+    const unsigned heapchk_mb =
+        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
+    EM_ASM({
+        try {
+            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
+                function() {});
+        } catch (e) {
+        }
+    }, heapchk_label, heapchk_mb);
+}
+#endif
+
+PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
+    : memory{memory_}, debug_context{std::move(debug_context_)},
+      geometry_pipeline{regs.internal, gs_unit, gs_setup},
+      shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())} {
+#ifdef __EMSCRIPTEN__
+    HeapBeaconPica("C2d0-pica-members-done");
+#endif
+    InitializeRegs();"""
+HEAPCHK_PICA_HELPER_MARKER = "static void HeapBeaconPica(const char* heapchk_label)"
+
+HEAPCHK_PICA_EXIT_ANCHOR = """    primitive_assembler.Reconfigure(PipelineRegs::TriangleTopology::List);
+}"""
+HEAPCHK_PICA_EXIT_INSERT = """    primitive_assembler.Reconfigure(PipelineRegs::TriangleTopology::List);
+#ifdef __EMSCRIPTEN__
+    HeapBeaconPica("C2d1-after-pica");
+#endif
+}"""
+HEAPCHK_PICA_EXIT_MARKER = 'HeapBeaconPica("C2d1-after-pica")'
+
+HEAPCHK_SW_HELPER_ANCHOR = "namespace SwRenderer {"
+HEAPCHK_SW_HELPER_INSERT = """namespace SwRenderer {
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/heap.h>
+static void HeapBeaconSW(const char* heapchk_label) {
+    const unsigned heapchk_mb =
+        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
+    EM_ASM({
+        try {
+            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
+                function() {});
+        } catch (e) {
+        }
+    }, heapchk_label, heapchk_mb);
+}
+#endif"""
+HEAPCHK_SW_HELPER_MARKER = "static void HeapBeaconSW(const char* heapchk_label)"
+
+HEAPCHK_SW_CTOR_ANCHOR = "      rasterizer{memory, pica} {}"
+HEAPCHK_SW_CTOR_INSERT = """      rasterizer{memory, pica} {
+#ifdef __EMSCRIPTEN__
+    HeapBeaconSW("C2d2-after-sw-renderer");
+#endif
+}"""
+HEAPCHK_SW_CTOR_MARKER = 'HeapBeaconSW("C2d2-after-sw-renderer")'
 
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
@@ -506,7 +581,17 @@ def main() -> int:
     ok = patch_file(libretro_cpp, HEAPCHK_C4_ANCHOR, HEAPCHK_C4_INSERT,
                     HEAPCHK_C4_MARKER, "heap checkpoint C4 do_load_game exit") and ok
     ok = patch_file(libretro_cpp, HEAPCHK_C5_ANCHOR, HEAPCHK_C5_INSERT,
-                    HEAPCHK_C5_MARKER, "heap checkpoints C5/C6 frames") and ok
+                    HEAPCHK_C5_MARKER, "heap checkpoints C5/C6/C7 frames") and ok
+    pica_core_cpp = root / "src" / "video_core" / "pica" / "pica_core.cpp"
+    ok = patch_file(pica_core_cpp, HEAPCHK_PICA_HELPER_ANCHOR, HEAPCHK_PICA_HELPER_INSERT,
+                    HEAPCHK_PICA_HELPER_MARKER, "heap beacon helper + C2d0 (pica)") and ok
+    ok = patch_file(pica_core_cpp, HEAPCHK_PICA_EXIT_ANCHOR, HEAPCHK_PICA_EXIT_INSERT,
+                    HEAPCHK_PICA_EXIT_MARKER, "heap beacon C2d1 after pica") and ok
+    sw_renderer_cpp = root / "src" / "video_core" / "renderer_software" / "renderer_software.cpp"
+    ok = patch_file(sw_renderer_cpp, HEAPCHK_SW_HELPER_ANCHOR, HEAPCHK_SW_HELPER_INSERT,
+                    HEAPCHK_SW_HELPER_MARKER, "heap beacon helper (software renderer)") and ok
+    ok = patch_file(sw_renderer_cpp, HEAPCHK_SW_CTOR_ANCHOR, HEAPCHK_SW_CTOR_INSERT,
+                    HEAPCHK_SW_CTOR_MARKER, "heap beacon C2d2 after software renderer") and ok
     return 0 if ok else 1
 
 
