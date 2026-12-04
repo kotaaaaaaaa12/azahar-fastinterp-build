@@ -411,7 +411,7 @@ HEAPCHK_C5_INSERT = """        emu_instance->game_loaded = do_load_game();
     }
 #endif
 #ifdef __EMSCRIPTEN__
-    {
+    if (emu_instance->game_loaded) {
         static int heapchk_frame = 0;
         ++heapchk_frame;
         if (heapchk_frame == 1) {
@@ -424,6 +424,42 @@ HEAPCHK_C5_INSERT = """        emu_instance->game_loaded = do_load_game();
     }
 #endif"""
 HEAPCHK_C5_MARKER = 'HeapCheckpointLR("C5-run-frame1")'
+
+# 12. Shrink the default pthread stack size on Emscripten (THE heap fix).
+# The EmulatorJS/RetroArch link sets DEFAULT_PTHREAD_STACK_SIZE to
+# 128 MiB (verified in the built core's JS glue:
+# __emscripten_thread_init(..., 134217728, ...)), so every pthread
+# Azahar creates without an explicit stack size allocates a 128 MiB
+# stack from the shared WASM heap: the log backend (1), the FS async
+# worker (1), the software-renderer pool (4 on the test device), the
+# custom-texture workers (2, lazy), ... The r16/r17 heap beacons
+# localized the fatal growth to exactly these creations (services
+# +148MB, software renderer +537MB). On iOS the tab is jetsam-killed
+# once the heap passes ~2GB. musl exposes the default as the writable
+# global __default_stacksize; assigning it during static
+# initialization (before RetroArch calls any core entry point, hence
+# before any Azahar thread exists) makes every later pthread use the
+# small stack. Verified locally with Emscripten 3.1.74 + node: with
+# the assignment first, a created thread causes zero heap growth,
+# vs ~+117MB without it. 4 MiB is 32x the native musl default and
+# ample for Azahar's worker pools (rendering/FS/texture decode).
+PTHREAD_STACK_ANCHOR = "CitraLibRetro* emu_instance;"
+PTHREAD_STACK_INSERT = """CitraLibRetro* emu_instance;
+
+#ifdef __EMSCRIPTEN__
+#include <stddef.h>
+// musl's writable default pthread stack size (see patch note above).
+extern "C" size_t __default_stacksize;
+namespace {
+// Runs during module static initialization, before any core entry
+// point is called and before Azahar creates any thread.
+[[maybe_unused]] const bool shrink_default_pthread_stack = [] {
+    __default_stacksize = 4 * 1024 * 1024;
+    return true;
+}();
+} // namespace
+#endif"""
+PTHREAD_STACK_MARKER = "shrink_default_pthread_stack"
 
 # 11. Heap beacons inside GPU construction (diagnostic, temporary).
 # The patch-10 beacons localized the +~537MB growth to the window
@@ -592,6 +628,8 @@ def main() -> int:
                     HEAPCHK_SW_HELPER_MARKER, "heap beacon helper (software renderer)") and ok
     ok = patch_file(sw_renderer_cpp, HEAPCHK_SW_CTOR_ANCHOR, HEAPCHK_SW_CTOR_INSERT,
                     HEAPCHK_SW_CTOR_MARKER, "heap beacon C2d2 after software renderer") and ok
+    ok = patch_file(libretro_cpp, PTHREAD_STACK_ANCHOR, PTHREAD_STACK_INSERT,
+                    PTHREAD_STACK_MARKER, "shrink default pthread stack (heap fix)") and ok
     return 0 if ok else 1
 
 
