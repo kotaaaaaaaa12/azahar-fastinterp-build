@@ -35,6 +35,13 @@ Patches:
    menu uploading empty frames. Android gets USING_GLES; Emscripten
    (WebGL2 = OpenGL ES 3) needs the same treatment so the core asks for
    RETRO_HW_CONTEXT_OPENGLES3 instead.
+6. Defer the game load from context_reset to the first retro_run on
+   Emscripten. With patch 5 the core boots and starts loading, but the
+   rasterizer's first glEnableVertexAttribArray crashes inside
+   Emscripten's GL emulation (GL.currentContext.clientBuffers is not
+   populated for the context that is current during context_reset in
+   the EmulatorJS frontend). During retro_run the HW context is
+   guaranteed current by the libretro contract, so load there instead.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -79,6 +86,40 @@ endif()
 """
 GLES_MARKER = "if(EMSCRIPTEN)\n  target_compile_definitions(citra_libretro_common PRIVATE USING_GLES)"
 
+DEFER_FIELD_ANCHOR = "    bool game_loaded = false;\n"
+DEFER_FIELD_INSERT = "    bool game_loaded = false;\n    bool load_deferred = false;\n"
+DEFER_FIELD_MARKER = "    bool load_deferred = false;"
+
+DEFER_CTX_ANCHOR = ("    if (!emu_instance->game_loaded) {\n"
+                    "        emu_instance->game_loaded = do_load_game();\n"
+                    "    } else {")
+DEFER_CTX_INSERT = ("    if (!emu_instance->game_loaded) {\n"
+                    "#ifdef __EMSCRIPTEN__\n"
+                    "        // The web frontend may invoke context_reset before its GL\n"
+                    "        // context is current in the Emscripten GL layer; the\n"
+                    "        // rasterizer's first GL calls would crash there. Defer\n"
+                    "        // the load to the first retro_run (see below).\n"
+                    "        emu_instance->load_deferred = true;\n"
+                    "#else\n"
+                    "        emu_instance->game_loaded = do_load_game();\n"
+                    "#endif\n"
+                    "    } else {")
+DEFER_CTX_MARKER = "        emu_instance->load_deferred = true;"
+
+DEFER_RUN_ANCHOR = ("void retro_run() {\n"
+                    "    if (!emu_instance->game_loaded) {")
+DEFER_RUN_INSERT = ("void retro_run() {\n"
+                    "#ifdef __EMSCRIPTEN__\n"
+                    "    if (!emu_instance->game_loaded && emu_instance->load_deferred) {\n"
+                    "        // Deferred from context_reset: the HW context is\n"
+                    "        // guaranteed current while retro_run executes.\n"
+                    "        emu_instance->load_deferred = false;\n"
+                    "        emu_instance->game_loaded = do_load_game();\n"
+                    "    }\n"
+                    "#endif\n"
+                    "    if (!emu_instance->game_loaded) {")
+DEFER_RUN_MARKER = "    if (!emu_instance->game_loaded && emu_instance->load_deferred) {"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -109,6 +150,13 @@ def main() -> int:
                     THREAD_ANCHOR, THREAD_INSERT, THREAD_MARKER, "thread name on Emscripten") and ok
     ok = patch_file(root / "src" / "citra_libretro" / "CMakeLists.txt",
                     GLES_ANCHOR, GLES_INSERT, GLES_MARKER, "USING_GLES on Emscripten") and ok
+    libretro_cpp = root / "src" / "citra_libretro" / "citra_libretro.cpp"
+    ok = patch_file(libretro_cpp, DEFER_FIELD_ANCHOR, DEFER_FIELD_INSERT,
+                    DEFER_FIELD_MARKER, "load_deferred field") and ok
+    ok = patch_file(libretro_cpp, DEFER_CTX_ANCHOR, DEFER_CTX_INSERT,
+                    DEFER_CTX_MARKER, "defer load in context_reset") and ok
+    ok = patch_file(libretro_cpp, DEFER_RUN_ANCHOR, DEFER_RUN_INSERT,
+                    DEFER_RUN_MARKER, "deferred load in retro_run") and ok
     return 0 if ok else 1
 
 
