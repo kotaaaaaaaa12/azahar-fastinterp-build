@@ -57,6 +57,14 @@ Patches:
    got the page killed at the moment the game started. On Emscripten,
    store the refs in an unordered_map holding only mapped pages; the
    raw pointer array (used by the CPU cores) is unchanged.
+9. Report savestates as unsupported on Emscripten. Measured locally
+   with a native build + allocation tracing: retro_serialize_size()
+   performs a FULL SaveStateBuffer() serialization (a growing
+   ostringstream holding the whole system state, FCRAM included) plus
+   a ZSTD compression of it, and RetroArch calls it while setting up
+   a loaded game. The transient allocations reach ~1.5GB for a real
+   game and the page is killed by iOS at the moment the game starts.
+   Returning 0 makes the frontend skip savestate setup entirely.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -253,6 +261,28 @@ PT_CLEAR_INSERT = ("    pointers.raw.fill(nullptr);\n"
                    "    attributes.fill(PageType::Unmapped);\n")
 PT_CLEAR_MARKER = "    pointers.refs.clear();"
 
+SS_SIZE_ANCHOR = """size_t retro_serialize_size() {
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn())
+        return 0;
+"""
+SS_SIZE_INSERT = """size_t retro_serialize_size() {
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn())
+        return 0;
+
+#ifdef __EMSCRIPTEN__
+    // SaveStateBuffer() serializes the entire system into a growing
+    // memory stream (FCRAM contents included) and ZSTD-compresses it.
+    // RetroArch calls this while setting up a loaded game, and for a
+    // real game the transient allocations exceed 1.5GB, which gets the
+    // page killed under the iOS memory ceiling at game start. Report
+    // savestates as unsupported in web builds instead.
+    return 0;
+#endif
+"""
+SS_SIZE_MARKER = "    // SaveStateBuffer() serializes the entire system into a growing"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -310,6 +340,8 @@ def main() -> int:
                     PT_SERIALIZE_MARKER, "page table sparse serialize") and ok
     ok = patch_file(memory_cpp, PT_CLEAR_ANCHOR, PT_CLEAR_INSERT,
                     PT_CLEAR_MARKER, "page table sparse Clear()") and ok
+    ok = patch_file(libretro_cpp, SS_SIZE_ANCHOR, SS_SIZE_INSERT,
+                    SS_SIZE_MARKER, "serialize_size unsupported on Emscripten") and ok
     return 0 if ok else 1
 
 
