@@ -71,9 +71,24 @@ jobs:
           git -C ejs-build/compile/azahar log --oneline -1
           ls ejs-build/compile/azahar/src/core/arm/fastinterp/
 
+      # Upstream CMakeLists assumes tsl::robin_map comes from dynarmic, which
+      # is never added on generic (wasm) targets. patch-azahar.py adds the
+      # bundled robin-map explicitly. Future source fixes should go into
+      # patch-azahar.py so this workflow file does not need editing again.
+      - name: Patch Azahar for the generic build
+        run: python3 patch-azahar.py ejs-build/compile/azahar
+
       - name: Build the azahar core
         working-directory: ejs-build
         run: bash build.sh --core=azahar
+
+      - name: Show build log tails on failure
+        if: failure()
+        run: |
+          for f in ejs-build/output/logs/*.log; do
+            echo "===== $f (last 120 lines) ====="
+            tail -n 120 "$f"
+          done
 
       - name: Verify FastInterp made it into the wasm
         if: always()
