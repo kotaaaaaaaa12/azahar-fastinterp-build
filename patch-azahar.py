@@ -42,6 +42,14 @@ Patches:
    populated for the context that is current during context_reset in
    the EmulatorJS frontend). During retro_run the HW context is
    guaranteed current by the libretro contract, so load there instead.
+   (Kept even though the GL path was later abandoned for the software
+   renderer: loading in retro_run is harmless and better defined.)
+7. Allocate only the Old 3DS FCRAM (128MB) on Emscripten when the
+   frontend selected Old 3DS mode. Upstream always reserves the New
+   3DS FCRAM (256MB); under the iOS per-process memory ceiling the
+   extra 128MB of WASM heap helps push the page into a jetsam kill
+   during game loading. MemorySystem is constructed from System::Init
+   during Load, after core options are parsed, so the mode is known.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -127,6 +135,27 @@ DEFER_FWD_INSERT = ("CitraLibRetro* emu_instance;\n\n"
                     "static bool do_load_game();\n")
 DEFER_FWD_MARKER = "static bool do_load_game();"
 
+FCRAM_HELPER_ANCHOR = "class MemorySystem::Impl {"
+FCRAM_HELPER_INSERT = """// Web builds run under a strict per-process memory ceiling (iOS kills
+// the page when it is exceeded). The 256MB New 3DS FCRAM reservation is
+// only needed for New 3DS titles; when the frontend selected Old 3DS
+// mode, allocate the 128MB Old 3DS FCRAM instead.
+static std::size_t FcramBufferSize() {
+#ifdef __EMSCRIPTEN__
+    if (!Settings::values.is_new_3ds.GetValue()) {
+        return Memory::FCRAM_SIZE;
+    }
+#endif
+    return Memory::FCRAM_N3DS_SIZE;
+}
+
+class MemorySystem::Impl {"""
+FCRAM_HELPER_MARKER = "static std::size_t FcramBufferSize() {"
+
+FCRAM_ALLOC_ANCHOR = "    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);"
+FCRAM_ALLOC_INSERT = "    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(FcramBufferSize());"
+FCRAM_ALLOC_MARKER = "std::make_unique<u8[]>(FcramBufferSize())"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -166,6 +195,11 @@ def main() -> int:
                     DEFER_RUN_MARKER, "deferred load in retro_run") and ok
     ok = patch_file(libretro_cpp, DEFER_FWD_ANCHOR, DEFER_FWD_INSERT,
                     DEFER_FWD_MARKER, "do_load_game forward declaration") and ok
+    memory_cpp = root / "src" / "core" / "memory.cpp"
+    ok = patch_file(memory_cpp, FCRAM_HELPER_ANCHOR, FCRAM_HELPER_INSERT,
+                    FCRAM_HELPER_MARKER, "FCRAM size helper") and ok
+    ok = patch_file(memory_cpp, FCRAM_ALLOC_ANCHOR, FCRAM_ALLOC_INSERT,
+                    FCRAM_ALLOC_MARKER, "FCRAM allocation size") and ok
     return 0 if ok else 1
 
 
