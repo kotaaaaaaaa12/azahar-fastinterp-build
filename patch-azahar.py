@@ -27,6 +27,14 @@ Patches:
    Emscripten has no pthread_setname_np; the generic POSIX branch would
    leave another aborting missing-function stub that fires when Azahar
    names its threads. Make it a no-op on Emscripten.
+5. USING_GLES for the Emscripten libretro build.
+   Without it the core requests a desktop OpenGL 4.3 core-profile HW
+   context (RETRO_HW_CONTEXT_OPENGL_CORE), which a WebGL2 frontend
+   cannot provide; context_reset then fails to load GL functions and
+   returns silently, so the game never loads and RetroArch sits in its
+   menu uploading empty frames. Android gets USING_GLES; Emscripten
+   (WebGL2 = OpenGL ES 3) needs the same treatment so the core asks for
+   RETRO_HW_CONTEXT_OPENGLES3 instead.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -58,6 +66,19 @@ THREAD_INSERT = ("void SetCurrentThreadName(const char* name) {\n"
                  "#ifdef __EMSCRIPTEN__\n    (void)name;\n#elif defined(__APPLE__)")
 THREAD_MARKER = "#ifdef __EMSCRIPTEN__\n    (void)name;"
 
+GLES_ANCHOR = 'target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO)\n'
+GLES_INSERT = GLES_ANCHOR + """
+# WebGL2 is OpenGL ES 3: request an OPENGLES3 HW context like Android does,
+# instead of a desktop OpenGL 4.3 core-profile context the frontend cannot
+# provide (context_reset would fail loading GL functions and never load
+# the game).
+if(EMSCRIPTEN)
+  target_compile_definitions(citra_libretro_common PRIVATE USING_GLES)
+  target_compile_definitions(citra_libretro PRIVATE USING_GLES)
+endif()
+"""
+GLES_MARKER = "if(EMSCRIPTEN)\n  target_compile_definitions(citra_libretro_common PRIVATE USING_GLES)"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -86,6 +107,8 @@ def main() -> int:
                     TICKS_ANCHOR, TICKS_INSERT, TICKS_MARKER, "arm_tick_counts for FastInterp") and ok
     ok = patch_file(root / "src" / "common" / "thread.cpp",
                     THREAD_ANCHOR, THREAD_INSERT, THREAD_MARKER, "thread name on Emscripten") and ok
+    ok = patch_file(root / "src" / "citra_libretro" / "CMakeLists.txt",
+                    GLES_ANCHOR, GLES_INSERT, GLES_MARKER, "USING_GLES on Emscripten") and ok
     return 0 if ok else 1
 
 
