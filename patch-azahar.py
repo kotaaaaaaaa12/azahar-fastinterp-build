@@ -112,6 +112,27 @@ Patches:
     texture-buffer views.
 17. Bind the LUT textures as GL_TEXTURE_2D on Emscripten
     (gl_state.cpp), matching patch 16.
+18. Remove ES 3.1-only GL calls from the WebGL2 path (GL port,
+    stage 1, round 2). The first fastinterp-gl device run trapped
+    with "call_indirect to a signature that does not match" inside
+    GL renderer construction (after the PicaCore beacon, before the
+    after-GPU beacon): glad loads these entry points through the
+    frontend's proc-address table, where ES 3.1 functions do not
+    exist, leaving an invalid pointer that traps when called.
+    a) gl_rasterizer.cpp's constructor ends with
+       glEnable(GL_SAMPLE_SHADING) + glMinSampleShading (ES 3.1);
+       skip them (and the GL_MULTISAMPLE enable, not an ES cap) on
+       Emscripten.
+    b) gl_blit_helper.cpp sets helper-program uniforms with
+       glProgramUniform* (ES 3.1) at program creation and on every
+       blit; route them through helpers that bind the program and
+       use glUniform* on Emscripten, restoring the previous binding
+       (the state tracker is never desynced).
+    Patch 13's source rewrite also strips layout(location = N)
+    from uniform declarations (an ES 3.10 feature the fullscreen
+    triangle / blit / format-reinterpreter shaders use to pin
+    uniform locations); locations then follow declaration order,
+    which matches the order the helpers set them in.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -642,6 +663,20 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
                     ++close;
                 }
                 if (close < source.size()) {
+                    // ES 3.00 also lacks layout(location = N) for
+                    // uniforms (an ES 3.10 feature) that the helper
+                    // shaders use to pin uniform locations; drop
+                    // location items when the qualifier list belongs
+                    // to a uniform declaration (locations then follow
+                    // declaration order).
+                    std::size_t decl = close + 1;
+                    while (decl < source.size() &&
+                           (source[decl] == ' ' || source[decl] == '\t')) {
+                        ++decl;
+                    }
+                    const bool is_uniform =
+                        source.compare(decl, 7, "uniform") == 0 &&
+                        (decl + 7 >= source.size() || !is_ident_char(source[decl + 7]));
                     std::vector<std::string> kept;
                     std::size_t item_begin = open + 1;
                     for (std::size_t k = open + 1; k <= close; ++k) {
@@ -652,7 +687,8 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
                             item = (b == std::string::npos) ? std::string{}
                                                             : item.substr(b, e - b + 1);
                             if (!item.empty() && item.rfind("binding", 0) != 0 &&
-                                item.rfind("set", 0) != 0) {
+                                item.rfind("set", 0) != 0 &&
+                                !(is_uniform && item.rfind("location", 0) == 0)) {
                                 kept.push_back(item);
                             }
                             item_begin = k + 1;
@@ -976,6 +1012,89 @@ LUT_STATE_RGBA_INSERT = """#ifdef __EMSCRIPTEN__
 #endif"""
 LUT_STATE_RGBA_MARKER = "        glBindTexture(GL_TEXTURE_2D, texture_buffer_lut_rgba.texture_buffer);"
 
+# 18a. No sample shading on Emscripten (ES 3.1; the glad pointer is
+# invalid under WebGL2 and calling it traps).
+SAMPLE_SHADING_ANCHOR = """    glEnable(GL_BLEND);
+
+    glEnable(GL_MULTISAMPLE);
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(1.0f);
+}"""
+SAMPLE_SHADING_INSERT = """    glEnable(GL_BLEND);
+
+#ifndef __EMSCRIPTEN__
+    // Sample shading is OpenGL ES 3.1; WebGL2 does not provide
+    // GL_SAMPLE_SHADING / glMinSampleShading (the loaded function
+    // pointer is invalid and calling it traps), and multisampling
+    // is not an enable in ES.
+    glEnable(GL_MULTISAMPLE);
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(1.0f);
+#endif
+}"""
+SAMPLE_SHADING_MARKER = "Sample shading is OpenGL ES 3.1; WebGL2 does not provide"
+
+# 18b. glProgramUniform* is ES 3.1. Route the blit helper's uniform
+# sets through helpers that bind + glUniform on Emscripten.
+BLIT_HELPERS_ANCHOR = "OGLProgram CreateProgram(std::string_view frag, std::string_view debug_name) {"
+BLIT_HELPERS_INSERT = """// glProgramUniform* is OpenGL ES 3.1 and does not exist in WebGL2
+// (the loaded function pointer is invalid and calling it traps).
+// On Emscripten, bind the program and set the uniform the ES 3.00
+// way instead, restoring the previous binding afterwards so the
+// OpenGLState tracker is never desynced.
+static void SetProgramUniform2f(GLuint program, GLint location, GLfloat x, GLfloat y) {
+#ifdef __EMSCRIPTEN__
+    GLint previous = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+    glUseProgram(program);
+    glUniform2f(location, x, y);
+    glUseProgram(static_cast<GLuint>(previous));
+#else
+    glProgramUniform2f(program, location, x, y);
+#endif
+}
+
+static void SetProgramUniform1f(GLuint program, GLint location, GLfloat x) {
+#ifdef __EMSCRIPTEN__
+    GLint previous = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+    glUseProgram(program);
+    glUniform1f(location, x);
+    glUseProgram(static_cast<GLuint>(previous));
+#else
+    glProgramUniform1f(program, location, x);
+#endif
+}
+
+OGLProgram CreateProgram(std::string_view frag, std::string_view debug_name) {"""
+BLIT_HELPERS_MARKER = "static void SetProgramUniform2f"
+
+BLIT_CREATE_ANCHOR = """    glProgramUniform2f(program.handle, 0, 1.f, 1.f);
+    glProgramUniform2f(program.handle, 1, 0.f, 0.f);"""
+BLIT_CREATE_INSERT = """    SetProgramUniform2f(program.handle, 0, 1.f, 1.f);
+    SetProgramUniform2f(program.handle, 1, 0.f, 0.f);"""
+BLIT_CREATE_MARKER = "SetProgramUniform2f(program.handle, 0, 1.f, 1.f);"
+
+BLIT_XBRZ_ANCHOR = "    glProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));"
+BLIT_XBRZ_INSERT = "    SetProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));"
+BLIT_XBRZ_MARKER = "SetProgramUniform1f(xbrz_program.handle, 2"
+
+BLIT_SETPARAMS_ANCHOR = """    glProgramUniform2f(
+        program.handle, 0,
+        static_cast<float>(src_rect.right - src_rect.left) / static_cast<float>(src_extent.width),
+        static_cast<float>(src_rect.top - src_rect.bottom) / static_cast<float>(src_extent.height));
+    glProgramUniform2f(program.handle, 1,
+                       static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
+                       static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));"""
+BLIT_SETPARAMS_INSERT = """    SetProgramUniform2f(
+        program.handle, 0,
+        static_cast<float>(src_rect.right - src_rect.left) / static_cast<float>(src_extent.width),
+        static_cast<float>(src_rect.top - src_rect.bottom) / static_cast<float>(src_extent.height));
+    SetProgramUniform2f(program.handle, 1,
+                          static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
+                          static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));"""
+BLIT_SETPARAMS_MARKER = "SetProgramUniform2f(\n        program.handle, 0,"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -1104,6 +1223,17 @@ def main() -> int:
                     LUT_STATE_RG_MARKER, "bind RG LUT as 2D texture") and ok
     ok = patch_file(gl_state_cpp, LUT_STATE_RGBA_ANCHOR, LUT_STATE_RGBA_INSERT,
                     LUT_STATE_RGBA_MARKER, "bind RGBA LUT as 2D texture") and ok
+    ok = patch_file(gl_rasterizer_cpp, SAMPLE_SHADING_ANCHOR, SAMPLE_SHADING_INSERT,
+                    SAMPLE_SHADING_MARKER, "no sample shading on Emscripten") and ok
+    gl_blit_helper_cpp = root / "src" / "video_core" / "renderer_opengl" / "gl_blit_helper.cpp"
+    ok = patch_file(gl_blit_helper_cpp, BLIT_HELPERS_ANCHOR, BLIT_HELPERS_INSERT,
+                    BLIT_HELPERS_MARKER, "blit uniform helpers") and ok
+    ok = patch_file(gl_blit_helper_cpp, BLIT_CREATE_ANCHOR, BLIT_CREATE_INSERT,
+                    BLIT_CREATE_MARKER, "blit CreateProgram uniforms") and ok
+    ok = patch_file(gl_blit_helper_cpp, BLIT_XBRZ_ANCHOR, BLIT_XBRZ_INSERT,
+                    BLIT_XBRZ_MARKER, "blit xbrz uniform") and ok
+    ok = patch_file(gl_blit_helper_cpp, BLIT_SETPARAMS_ANCHOR, BLIT_SETPARAMS_INSERT,
+                    BLIT_SETPARAMS_MARKER, "blit SetParams uniforms") and ok
     return 0 if ok else 1
 
 
