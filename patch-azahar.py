@@ -68,11 +68,12 @@ Patches:
    (Kept, but note: run #15/r14 showed the on-device spike unchanged
    to the byte, so this frontend apparently does not call it at load;
    it remains a real allocation bomb for any frontend that does.)
-10. Heap checkpoints (diagnostic, temporary). Log the WASM heap size
-    and busy-wait ~900ms at load milestones (libretro entry, System::
-    Init stages, AppLoader::Load, first frames) so the frontend's
-    heap sampler records one plateau per stage and the exported
-    diagnostics pinpoint where the ~1.5GB growth happens.
+10. Heap checkpoints (diagnostic, temporary). Report the WASM heap
+    size at load milestones (libretro entry, System::Init stages,
+    AppLoader::Load, first frames) via a fire-and-forget fetch() to
+    /heapchk/<stage>/<MB>, captured by the frontend's request log in
+    the exported diagnostics, pinpointing where the ~1.5GB growth
+    happens.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -294,21 +295,28 @@ SS_SIZE_MARKER = "    // SaveStateBuffer() serializes the entire system into a g
 # 10. Heap checkpoints (diagnostic, Emscripten only). Patch 9 did not
 # change the on-device spike (r13 and r14 peaks are byte-identical), so
 # the ~1.5GB one-step heap growth at game start is elsewhere. These
-# checkpoints log the WASM heap size at load milestones and busy-wait
-# ~900ms each, so the frontend's heap sampler records a plateau per
-# stage and the exported diagnostics show exactly between which two
-# stages the heap explodes. Remove once the culprit is found.
+# checkpoints report the WASM heap size at load milestones via a
+# fire-and-forget fetch() to /heapchk/<stage>/<MB>, which the
+# frontend's request log captures in the exported diagnostics (the
+# load runs on the page's main thread, so timer-based heap sampling
+# starves and cannot observe plateaus). Remove once the culprit is
+# found.
 HEAPCHK_CORE_HELPER_ANCHOR = """System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                   Frontend::EmuWindow* secondary_window) {"""
 HEAPCHK_CORE_HELPER_INSERT = """#ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/heap.h>
 static void HeapCheckpoint(const char* heapchk_label) {
-    LOG_CRITICAL(Core, "HEAPCHK {} heap={}MB", heapchk_label,
-                 static_cast<unsigned>(emscripten_get_heap_size() / 1048576));
-    const double heapchk_start = emscripten_get_now();
-    while (emscripten_get_now() - heapchk_start < 900.0) {
-    }
+    const unsigned heapchk_mb =
+        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
+    LOG_CRITICAL(Core, "HEAPCHK {} heap={}MB", heapchk_label, heapchk_mb);
+    EM_ASM({
+        try {
+            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
+                function() {});
+        } catch (e) {
+        }
+    }, heapchk_label, heapchk_mb);
 }
 #else
 static void HeapCheckpoint(const char*) {}
@@ -354,13 +362,19 @@ HEAPCHK_LR_HELPER_INSERT = """#ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/heap.h>
 static void HeapCheckpointLR(const char* heapchk_label) {
+    const unsigned heapchk_mb =
+        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
     char heapchk_msg[96];
     std::snprintf(heapchk_msg, sizeof(heapchk_msg), "%s heap=%uMB", heapchk_label,
-                  static_cast<unsigned>(emscripten_get_heap_size() / 1048576));
+                  heapchk_mb);
     LibRetro::DisplayMessage(heapchk_msg);
-    const double heapchk_start = emscripten_get_now();
-    while (emscripten_get_now() - heapchk_start < 900.0) {
-    }
+    EM_ASM({
+        try {
+            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
+                function() {});
+        } catch (e) {
+        }
+    }, heapchk_label, heapchk_mb);
 }
 #endif
 
