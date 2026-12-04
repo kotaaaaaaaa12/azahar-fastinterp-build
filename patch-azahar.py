@@ -50,6 +50,13 @@ Patches:
    extra 128MB of WASM heap helps push the page into a jetsam kill
    during game loading. MemorySystem is constructed from System::Init
    during Load, after core options are parsed, so the mode is known.
+8. Sparse page-table refs on Emscripten. Each process PageTable holds
+   a dense array of 1M MemoryRef (40 bytes each = ~40MB, ~49MB with
+   the pointer and attribute arrays), and dozens of processes are
+   created at boot, which grew the WASM heap by ~1.5GB in one step and
+   got the page killed at the moment the game started. On Emscripten,
+   store the refs in an unordered_map holding only mapped pages; the
+   raw pointer array (used by the CPU cores) is unchanged.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -156,6 +163,96 @@ FCRAM_ALLOC_ANCHOR = "    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(M
 FCRAM_ALLOC_INSERT = "    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(FcramBufferSize());"
 FCRAM_ALLOC_MARKER = "std::make_unique<u8[]>(FcramBufferSize())"
 
+PT_INCLUDE_ANCHOR = "#include <boost/serialization/vector.hpp>\n"
+PT_INCLUDE_INSERT = PT_INCLUDE_ANCHOR + "#include <boost/serialization/unordered_map.hpp>\n#include <unordered_map>\n"
+PT_INCLUDE_MARKER = "#include <boost/serialization/unordered_map.hpp>"
+
+PT_REFS_ANCHOR = ("        std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;\n"
+                  "        std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;\n")
+PT_REFS_INSERT = ("        std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;\n"
+                  "#ifdef __EMSCRIPTEN__\n"
+                  "        // Sparse storage: a dense 1M-entry MemoryRef array costs\n"
+                  "        // ~40MB per process page table and dozens of processes are\n"
+                  "        // created at boot, which exhausts the web memory ceiling.\n"
+                  "        // Keep only mapped pages (unmapped pages have a null ref).\n"
+                  "        std::unordered_map<VAddr, MemoryRef> refs;\n"
+                  "#else\n"
+                  "        std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;\n"
+                  "#endif\n")
+PT_REFS_MARKER = "        std::unordered_map<VAddr, MemoryRef> refs;"
+
+PT_ENTRY_ANCHOR = ("            Entry& operator=(MemoryRef value) {\n"
+                   "                pointers.raw[idx] = value.GetPtr();\n"
+                   "                pointers.refs[idx] = std::move(value);\n"
+                   "                return *this;\n"
+                   "            }\n")
+PT_ENTRY_INSERT = ("            Entry& operator=(MemoryRef value) {\n"
+                   "                pointers.raw[idx] = value.GetPtr();\n"
+                   "#ifdef __EMSCRIPTEN__\n"
+                   "                if (value) {\n"
+                   "                    pointers.refs[idx] = std::move(value);\n"
+                   "                } else {\n"
+                   "                    pointers.refs.erase(idx);\n"
+                   "                }\n"
+                   "#else\n"
+                   "                pointers.refs[idx] = std::move(value);\n"
+                   "#endif\n"
+                   "                return *this;\n"
+                   "            }\n")
+PT_ENTRY_MARKER = "                    pointers.refs.erase(idx);"
+
+PT_REF_ANCHOR = ("        const MemoryRef& Ref(std::size_t idx) {\n"
+                 "            return refs[idx];\n"
+                 "        }\n")
+PT_REF_INSERT = ("        const MemoryRef& Ref(std::size_t idx) {\n"
+                 "#ifdef __EMSCRIPTEN__\n"
+                 "            auto it = refs.find(static_cast<VAddr>(idx));\n"
+                 "            if (it != refs.end()) {\n"
+                 "                return it->second;\n"
+                 "            }\n"
+                 "            static const MemoryRef empty_ref{};\n"
+                 "            return empty_ref;\n"
+                 "#else\n"
+                 "            return refs[idx];\n"
+                 "#endif\n"
+                 "        }\n")
+PT_REF_MARKER = "            static const MemoryRef empty_ref{};"
+
+PT_SERIALIZE_ANCHOR = ("        ar & pointers.refs;\n"
+                       "        ar & attributes;\n"
+                       "        ar & watchpoint_pages_map;\n"
+                       "        for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {\n"
+                       "            pointers.raw[i] = pointers.refs[i].GetPtr();\n"
+                       "        }\n")
+PT_SERIALIZE_INSERT = ("        ar & pointers.refs;\n"
+                       "        ar & attributes;\n"
+                       "        ar & watchpoint_pages_map;\n"
+                       "#ifdef __EMSCRIPTEN__\n"
+                       "        if (Archive::is_loading::value) {\n"
+                       "            pointers.raw.fill(nullptr);\n"
+                       "            for (auto& [page_idx, ref] : pointers.refs) {\n"
+                       "                pointers.raw[page_idx] = ref.GetPtr();\n"
+                       "            }\n"
+                       "        }\n"
+                       "#else\n"
+                       "        for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {\n"
+                       "            pointers.raw[i] = pointers.refs[i].GetPtr();\n"
+                       "        }\n"
+                       "#endif\n")
+PT_SERIALIZE_MARKER = "            for (auto& [page_idx, ref] : pointers.refs) {"
+
+PT_CLEAR_ANCHOR = ("    pointers.raw.fill(nullptr);\n"
+                   "    pointers.refs.fill(MemoryRef());\n"
+                   "    attributes.fill(PageType::Unmapped);\n")
+PT_CLEAR_INSERT = ("    pointers.raw.fill(nullptr);\n"
+                   "#ifdef __EMSCRIPTEN__\n"
+                   "    pointers.refs.clear();\n"
+                   "#else\n"
+                   "    pointers.refs.fill(MemoryRef());\n"
+                   "#endif\n"
+                   "    attributes.fill(PageType::Unmapped);\n")
+PT_CLEAR_MARKER = "    pointers.refs.clear();"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -200,6 +297,19 @@ def main() -> int:
                     FCRAM_HELPER_MARKER, "FCRAM size helper") and ok
     ok = patch_file(memory_cpp, FCRAM_ALLOC_ANCHOR, FCRAM_ALLOC_INSERT,
                     FCRAM_ALLOC_MARKER, "FCRAM allocation size") and ok
+    memory_h = root / "src" / "core" / "memory.h"
+    ok = patch_file(memory_h, PT_INCLUDE_ANCHOR, PT_INCLUDE_INSERT,
+                    PT_INCLUDE_MARKER, "page table sparse includes") and ok
+    ok = patch_file(memory_h, PT_REFS_ANCHOR, PT_REFS_INSERT,
+                    PT_REFS_MARKER, "page table sparse refs") and ok
+    ok = patch_file(memory_h, PT_ENTRY_ANCHOR, PT_ENTRY_INSERT,
+                    PT_ENTRY_MARKER, "page table sparse entry assignment") and ok
+    ok = patch_file(memory_h, PT_REF_ANCHOR, PT_REF_INSERT,
+                    PT_REF_MARKER, "page table sparse Ref()") and ok
+    ok = patch_file(memory_h, PT_SERIALIZE_ANCHOR, PT_SERIALIZE_INSERT,
+                    PT_SERIALIZE_MARKER, "page table sparse serialize") and ok
+    ok = patch_file(memory_cpp, PT_CLEAR_ANCHOR, PT_CLEAR_INSERT,
+                    PT_CLEAR_MARKER, "page table sparse Clear()") and ok
     return 0 if ok else 1
 
 
