@@ -120,6 +120,13 @@ DEFER_RUN_INSERT = ("void retro_run() {\n"
                     "    if (!emu_instance->game_loaded) {")
 DEFER_RUN_MARKER = "    if (!emu_instance->game_loaded && emu_instance->load_deferred) {"
 
+DEFER_FWD_ANCHOR = "CitraLibRetro* emu_instance;\n"
+DEFER_FWD_INSERT = ("CitraLibRetro* emu_instance;\n\n"
+                    "// Forward declaration: retro_run (above do_load_game's definition)\n"
+                    "// performs the deferred load on Emscripten (patch 6).\n"
+                    "static bool do_load_game();\n")
+DEFER_FWD_MARKER = "static bool do_load_game();"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -157,6 +164,8 @@ def main() -> int:
                     DEFER_CTX_MARKER, "defer load in context_reset") and ok
     ok = patch_file(libretro_cpp, DEFER_RUN_ANCHOR, DEFER_RUN_INSERT,
                     DEFER_RUN_MARKER, "deferred load in retro_run") and ok
+    ok = patch_file(libretro_cpp, DEFER_FWD_ANCHOR, DEFER_FWD_INSERT,
+                    DEFER_FWD_MARKER, "do_load_game forward declaration") and ok
     return 0 if ok else 1
 
 
