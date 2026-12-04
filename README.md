@@ -45,12 +45,15 @@ The workflow runs on every push to `main`, or manually via
 
 ## Using the built core in RetroVault
 
-1. Download the `azahar-fastinterp-core` artifact and take
-   `azahar-thread-wasm.data`.
-2. Host a copy of the EmulatorJS **4.3.0-pre** `data/` directory (the version
-   RetroVault is pinned to) and replace `data/cores/azahar-thread-wasm.data`
-   with the built file.
-3. Point a test game's `dataPath` at that hosted `data/` directory.
+Done (RetroVault 2.24.0, 2026-12-04): RetroVault hosts a pruned mirror of
+the EmulatorJS **4.3.0-pre** `data/` directory in its own static assets
+(`assets/ejs/4.3.0-pre/data/`), with only `cores/azahar-thread-wasm.data`
+replaced by this build. The private 3DS comparison test has a `fastinterp`
+condition that points the player at that mirror; normal play still uses
+the pinned CDN runtime. The binary payloads are stored base64-encoded
+(split into `.b64.NNN` parts) and decoded during RetroVault's deploy
+build. To update the core: download the `azahar-fastinterp-core`
+artifact, re-encode `azahar-thread-wasm.data`, and replace the parts.
 
 ### Required core settings (important)
 
@@ -81,8 +84,27 @@ controlled test.
 
 ## Status
 
-First build is a feasibility check: whether FastInterp's computed-goto
-dispatch loop compiles and runs under Emscripten 3.1.74, and whether the
-upstream libretro frontend glue stays compatible with the EmulatorJS
-4.3.0-pre frontend. Check the *Verify FastInterp* step output and the
-build logs artifact.
+Working (2026-12-04). After eight runs the build produces a core with
+**zero missing runtime functions** (the pinned EmulatorJS core has none
+either) and FastInterp included; it is deployed in RetroVault 2.24.2's
+3DS comparison test. Fixes that were needed, all in `patch-azahar.py` or
+`cores.json`:
+
+1. `tsl::robin_map` fallback for generic builds (upstream only defines
+   it via dynarmic, which wasm never adds).
+2. LibreSSL `arc4random.h`: route `__EMSCRIPTEN__` to the Linux hooks.
+3. `-Wno-c++11-narrowing` for wasm32 (u64 → size_t braced-init errors).
+4. Rename LibreSSL's `MD5_Init/Update/Final` to `azahar_MD5_*` via `-D`
+   flags: they collided with RetroArch's own libretro-common MD5 at the
+   final link. (Excluding the LibreSSL archives instead linked fine but
+   aborted at runtime with `missing function: OPENSSL_init_ssl`.)
+5. Add `arm/dynarmic/arm_tick_counts.cpp` to the FastInterp sources:
+   FastInterp calls `Core::TicksForInstruction`, but upstream compiles
+   that file only on x86_64/arm64.
+6. Make `SetCurrentThreadName` a no-op on Emscripten (no
+   `pthread_setname_np`).
+
+Runtime requirement reminder: FastInterp needs
+`citra_use_cpu_jit=disabled` + `citra_use_fastinterp=enabled`, and the
+2127 option names (`citra_use_disk_shader_cache`, `citra_use_hw_shader`,
+`citra_enable_touch_touchscreen`, `citra_cpu_clock_percentage`).
