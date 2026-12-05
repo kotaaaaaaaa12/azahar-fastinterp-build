@@ -5,6 +5,7 @@ Unified diffs applied to the pristine Azahar 2127.1 tree by
 name order, skipping ones already applied). Edit these text
 files directly; keep the numbered history below in sync.
 
+- `00-libressl.patch` — arc4random hooks for Emscripten (submodule).
 - `01-core.patch` — build fixes, heap/stack fixes, diagnostics.
 - `02-gl-port.patch` — OpenGL-to-WebGL2 port (renderer_opengl
   plus the mouse tracker guard).
