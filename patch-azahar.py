@@ -143,6 +143,21 @@ Patches:
     glObjectLabel is KHR_debug (GL 4.3), not WebGL2, so its loaded
     pointer is invalid and the call traps on the first surface
     allocation inside renderer construction.
+20. WebGL2 shader-source fixes, round 4, plus compile/link failure
+    beacons (diagnostic, temporary). The round-3 core got past
+    surface allocation and died in InitOpenGLObjects:
+    glVertexAttribPointer(attrib_position) with attrib_position
+    == -1, i.e. the present program failed to compile or link.
+    GLSL ES 3.00 forbids layout(location = N) on varyings and has
+    no default fragment precision, both of which the helper
+    shaders rely on; the generated fragment shader also declares
+    default precisions for samplerBuffer/uimage2D, types ES 3.00
+    does not have. Patch 13's rewrite now strips varying
+    locations (stage-aware) and retargets/drops those precision
+    lines, and the fragment preamble gains default precisions.
+    LoadShader/LoadProgram beacon SHADERFAIL-<type>/LINKFAIL on
+    failure so the next device run shows whether any shader still
+    fails (Azahar's own log is not captured by the frontend).
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -616,8 +631,14 @@ GLSL_ADAPT_INSERT = r"""#ifdef __EMSCRIPTEN__
 //  - "binding = N" / "set = N" items are stripped from layout(...)
 //    qualifier lists; ES 3.00 does not know them. The bindings are
 //    assigned from the API side after linking (see LoadProgram).
+//  - "location = N" items are stripped where ES 3.00 forbids them:
+//    on uniform declarations and on varyings (vertex outputs and
+//    fragment inputs). Attribute locations (vertex inputs) and
+//    fragment output locations stay.
+//  - Default-precision statements for samplerBuffer / uimage2D (types
+//    ES 3.00 does not have) are retargeted to sampler2D / dropped.
 // Only the exact shapes the shader generators emit are handled.
-static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
+static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool is_fragment) {
     std::string source{source_view};
 
     static constexpr std::array<const char*, 3> lut_names{
@@ -654,6 +675,23 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
         }
     }
 
+    // The generated fragment shader declares default precisions for
+    // samplerBuffer and uimage2D, types ES 3.00 does not have; the
+    // LUT samplers are sampler2D here, so retarget that line and drop
+    // the image one.
+    const auto replace_all = [&source](const char* from, const char* to) {
+        const std::string from_str{from};
+        const std::string to_str{to};
+        for (std::size_t pos = 0; (pos = source.find(from_str, pos)) != std::string::npos;) {
+            source.replace(pos, from_str.size(), to_str);
+            pos += to_str.size();
+        }
+    };
+    replace_all("precision highp samplerBuffer;", "precision highp sampler2D;");
+    replace_all("precision mediump samplerBuffer;", "precision mediump sampler2D;");
+    replace_all("precision highp uimage2D;", "");
+    replace_all("precision mediump uimage2D;", "");
+
     const auto is_ident_char = [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                c == '_';
@@ -684,9 +722,32 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
                            (source[decl] == ' ' || source[decl] == '\t')) {
                         ++decl;
                     }
-                    const bool is_uniform =
-                        source.compare(decl, 7, "uniform") == 0 &&
-                        (decl + 7 >= source.size() || !is_ident_char(source[decl + 7]));
+                    // Skip interpolation qualifiers to find the
+                    // declaration keyword.
+                    const auto match_keyword = [&](std::size_t pos, const char* keyword) {
+                        const std::size_t len = std::char_traits<char>::length(keyword);
+                        return source.compare(pos, len, keyword) == 0 &&
+                               (pos + len >= source.size() ||
+                                !is_ident_char(source[pos + len]));
+                    };
+                    for (const char* qualifier : {"flat", "smooth", "centroid", "invariant"}) {
+                        if (match_keyword(decl, qualifier)) {
+                            decl += std::char_traits<char>::length(qualifier);
+                            while (decl < source.size() &&
+                                   (source[decl] == ' ' || source[decl] == '\t')) {
+                                ++decl;
+                            }
+                            break;
+                        }
+                    }
+                    const bool is_uniform = match_keyword(decl, "uniform");
+                    // ES 3.00 also lacks layout(location = N) on
+                    // varyings (vertex outputs / fragment inputs);
+                    // the helper shaders pin those locations, so drop
+                    // them and let the linker match by name.
+                    const bool is_varying =
+                        (is_fragment && match_keyword(decl, "in")) ||
+                        (!is_fragment && match_keyword(decl, "out"));
                     std::vector<std::string> kept;
                     std::size_t item_begin = open + 1;
                     for (std::size_t k = open + 1; k <= close; ++k) {
@@ -698,7 +759,7 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view) {
                                                             : item.substr(b, e - b + 1);
                             if (!item.empty() && item.rfind("binding", 0) != 0 &&
                                 item.rfind("set", 0) != 0 &&
-                                !(is_uniform && item.rfind("location", 0) == 0)) {
+                                !((is_uniform || is_varying) && item.rfind("location", 0) == 0)) {
                                 kept.push_back(item);
                             }
                             item_begin = k + 1;
@@ -733,7 +794,8 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
 #ifdef __EMSCRIPTEN__
     // WebGL2 speaks GLSL ES 3.00 only; rewrite the generated source
     // (layout bindings, LUT texture buffers) before compiling.
-    const std::string webgl_source = AdaptShaderSourceForWebGL(source);
+    const std::string webgl_source =
+        AdaptShaderSourceForWebGL(source, type == GL_FRAGMENT_SHADER);
     source = webgl_source;
 #endif
     std::string preamble;"""
@@ -748,6 +810,13 @@ GLSL_PREAMBLE_INSERT = r"""#endif // defined(GL_EXT_clip_cull_distance)
         // extensions do not exist there), so a bare 3.00 header is
         // equivalent.
         preamble = "#version 300 es\n";
+        if (type == GL_FRAGMENT_SHADER) {
+            // GLSL ES fragment shaders have no default float/int
+            // precision; several helper shaders rely on the
+            // desktop default. Shaders that declare their own
+            // precision simply override this.
+            preamble += "precision highp float;\nprecision highp int;\n";
+        }
 #endif
     } else {"""
 GLSL_PREAMBLE_MARKER = 'preamble = "#version 300 es\\n";'
@@ -1119,6 +1188,47 @@ OBJECT_LABEL_INSERT = """    if (!debug_name.empty()) {
     }"""
 OBJECT_LABEL_MARKER = "glObjectLabel (KHR_debug) does not exist in WebGL2"
 
+# 20. Shader compile/link failure beacons (diagnostic, temporary;
+# remove with patches 10-11). Same fetch-beacon channel as the heap
+# checkpoints; the frontend records them in the diagnostics export.
+SHADER_BEACON_INCLUDE_ANCHOR = "#include <glad/glad.h>"
+SHADER_BEACON_INCLUDE_INSERT = """#include <glad/glad.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif"""
+SHADER_BEACON_INCLUDE_MARKER = "#include <emscripten.h>"
+
+SHADER_FAIL_ANCHOR = "    glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);"
+SHADER_FAIL_INSERT = """    glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);
+#ifdef __EMSCRIPTEN__
+    if (result == GL_FALSE) {
+        EM_ASM(
+            {
+                try {
+                    fetch('/heapchk/SHADERFAIL-' + $0 + '/0', {keepalive : true})
+                        .catch(function() {});
+                } catch (e) {
+                }
+            },
+            static_cast<int>(type));
+    }
+#endif"""
+SHADER_FAIL_MARKER = "SHADERFAIL-"
+
+LINK_FAIL_ANCHOR = "    glGetProgramiv(program_id, GL_LINK_STATUS, &result);"
+LINK_FAIL_INSERT = """    glGetProgramiv(program_id, GL_LINK_STATUS, &result);
+#ifdef __EMSCRIPTEN__
+    if (result == GL_FALSE) {
+        EM_ASM({
+            try {
+                fetch('/heapchk/LINKFAIL/0', {keepalive : true}).catch(function() {});
+            } catch (e) {
+            }
+        });
+    }
+#endif"""
+LINK_FAIL_MARKER = "LINKFAIL"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -1261,6 +1371,13 @@ def main() -> int:
     ok = patch_file(root / "src" / "video_core" / "renderer_opengl" / "gl_texture_runtime.cpp",
                     OBJECT_LABEL_ANCHOR, OBJECT_LABEL_INSERT, OBJECT_LABEL_MARKER,
                     "no glObjectLabel on Emscripten") and ok
+    ok = patch_file(gl_shader_util_cpp, SHADER_BEACON_INCLUDE_ANCHOR,
+                    SHADER_BEACON_INCLUDE_INSERT, SHADER_BEACON_INCLUDE_MARKER,
+                    "emscripten.h include for shader beacons") and ok
+    ok = patch_file(gl_shader_util_cpp, SHADER_FAIL_ANCHOR, SHADER_FAIL_INSERT,
+                    SHADER_FAIL_MARKER, "shader compile failure beacon") and ok
+    ok = patch_file(gl_shader_util_cpp, LINK_FAIL_ANCHOR, LINK_FAIL_INSERT,
+                    LINK_FAIL_MARKER, "program link failure beacon") and ok
     return 0 if ok else 1
 
 
