@@ -1,0 +1,14 @@
+diff --git a/externals/libressl/crypto/compat/arc4random.h b/externals/libressl/crypto/compat/arc4random.h
+index ffa3239..8960e92 100644
+--- a/externals/libressl/crypto/compat/arc4random.h
++++ b/externals/libressl/crypto/compat/arc4random.h
+@@ -12,6 +12,9 @@
+ #elif defined(__hpux)
+ #include "arc4random_hpux.h"
+ 
++#elif defined(__EMSCRIPTEN__)
++#include "arc4random_linux.h"
++
+ #elif defined(__linux__)
+ #include "arc4random_linux.h"
+ 
