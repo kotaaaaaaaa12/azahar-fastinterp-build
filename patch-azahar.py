@@ -177,6 +177,18 @@ Patches:
     trap; shader fail beacons now carry the shader debug name.
     The guarded copies/clears/downloads are skipped, not emulated
     yet, so some texture content may be stale.
+22. GL port, stage 1, round 6. The round-5 core ran the game for
+    17 s with top/bottom screens present but gray: the frontend
+    log showed Emscripten rejecting glMapBufferRange with
+    MAP_UNSYNCHRONIZED, so every stream-buffer Map returned null
+    and vertex/uniform/index uploads went to low WASM memory
+    instead of the GPU. OGLStreamBuffer now stages through CPU
+    memory on Emscripten and uploads with glBufferSubData on
+    Unmap (restoring the previous binding). The shader beacons
+    also showed the fullscreen-triangle vertex shader still
+    failing: fma() is GLSL ES 3.10, and the generated fragment
+    shader's TEV combiner uses it too; the rewrite now defines
+    fma as a multiply-add macro when a shader uses it.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -658,6 +670,7 @@ GLSL_ADAPT_INSERT = r"""#ifdef __EMSCRIPTEN__
 //    ES 3.00 does not have) are retargeted to sampler2D / dropped.
 //  - gl_PerVertex block redeclarations are dropped; ES 3.00 does
 //    not allow them.
+//  - fma() (ES 3.10) is defined as a multiply-add macro.
 // Only the exact shapes the shader generators emit are handled.
 static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool is_fragment) {
     std::string source{source_view};
@@ -728,6 +741,11 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool 
         }
         source.erase(begin, end + 2 - begin);
         pos = begin;
+    }
+
+    // fma() is GLSL ES 3.10; expand it to a multiply-add.
+    if (source.find("fma(") != std::string::npos) {
+        source = "#define fma(a, b, c) ((a) * (b) + (c))\n" + source;
     }
 
     const auto is_ident_char = [](char c) {
@@ -1343,6 +1361,33 @@ RES_TEX_1D_ANCHOR = '        glTexStorage1D(target, levels, internalformat, widt
 RES_TEX_1D_INSERT = '// no glTexStorage1D on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glTexStorage1D(target, levels, internalformat, width);\n#endif'
 RES_TEX_1D_MARKER = 'no glTexStorage1D on Emscripten (WebGL2)'
 
+# 22. Stream-buffer CPU staging on Emscripten (see docstring).
+
+STREAM_INCLUDE_ANCHOR = '#include <tuple>'
+STREAM_INCLUDE_INSERT = '#include <tuple>\n#include <vector>'
+STREAM_INCLUDE_MARKER = '#include <vector>'
+
+STREAM_MEMBER_ANCHOR = '    u8* mapped_ptr = nullptr;'
+STREAM_MEMBER_INSERT = '    u8* mapped_ptr = nullptr;\n#ifdef __EMSCRIPTEN__\n    // CPU staging for Map/Unmap; WebGL2 has no buffer mapping.\n    std::vector<u8> staging;\n#endif'
+STREAM_MEMBER_MARKER = 'CPU staging for Map/Unmap'
+
+STREAM_CTOR_STORAGE_ANCHOR = '    if (GLAD_GL_ARB_buffer_storage) {'
+STREAM_CTOR_STORAGE_INSERT = '    // Buffer storage does not exist in WebGL2.\n#ifdef __EMSCRIPTEN__\n    if (false) {\n#else\n    if (GLAD_GL_ARB_buffer_storage) {\n#endif'
+STREAM_CTOR_STORAGE_MARKER = 'Buffer storage does not exist in WebGL2'
+
+STREAM_CTOR_STAGING_ANCHOR = '    } else {\n        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);\n    }'
+STREAM_CTOR_STAGING_INSERT = '    } else {\n        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);\n    }\n#ifdef __EMSCRIPTEN__\n    staging.resize(buffer_size);\n#endif'
+STREAM_CTOR_STAGING_MARKER = 'staging.resize(buffer_size)'
+
+STREAM_MAP_ANCHOR = '    if (invalidate || !persistent) {\n        MICROPROFILE_SCOPE(OpenGL_StreamBuffer);\n        GLbitfield flags = GL_MAP_WRITE_BIT | (persistent ? GL_MAP_PERSISTENT_BIT : 0) |\n                           (coherent ? GL_MAP_COHERENT_BIT : GL_MAP_FLUSH_EXPLICIT_BIT) |\n                           (invalidate ? GL_MAP_INVALIDATE_BUFFER_BIT : GL_MAP_UNSYNCHRONIZED_BIT);\n        mapped_ptr = static_cast<u8*>(\n            glMapBufferRange(gl_target, buffer_pos, buffer_size - buffer_pos, flags));\n        mapped_offset = buffer_pos;\n    }\n\n    return std::make_tuple(mapped_ptr + buffer_pos - mapped_offset, buffer_pos, invalidate);'
+STREAM_MAP_INSERT = "#ifdef __EMSCRIPTEN__\n    // WebGL2 has no buffer mapping (and Emscripten's emulation\n    // rejects MAP_UNSYNCHRONIZED, returning null); write into CPU\n    // staging and upload on Unmap.\n    mapped_ptr = staging.data();\n    mapped_offset = 0;\n    return std::make_tuple(mapped_ptr + buffer_pos, buffer_pos, invalidate);\n#else\n    if (invalidate || !persistent) {\n        MICROPROFILE_SCOPE(OpenGL_StreamBuffer);\n        GLbitfield flags = GL_MAP_WRITE_BIT | (persistent ? GL_MAP_PERSISTENT_BIT : 0) |\n                           (coherent ? GL_MAP_COHERENT_BIT : GL_MAP_FLUSH_EXPLICIT_BIT) |\n                           (invalidate ? GL_MAP_INVALIDATE_BUFFER_BIT : GL_MAP_UNSYNCHRONIZED_BIT);\n        mapped_ptr = static_cast<u8*>(\n            glMapBufferRange(gl_target, buffer_pos, buffer_size - buffer_pos, flags));\n        mapped_offset = buffer_pos;\n    }\n\n    return std::make_tuple(mapped_ptr + buffer_pos - mapped_offset, buffer_pos, invalidate);\n#endif"
+STREAM_MAP_MARKER = 'WebGL2 has no buffer mapping (and Emscripten'
+
+STREAM_UNMAP_ANCHOR = 'void OGLStreamBuffer::Unmap(GLsizeiptr size) {\n    ASSERT(size <= mapped_size);\n\n    if (!coherent && size > 0) {\n        glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);\n    }\n\n    if (!persistent) {\n        glUnmapBuffer(gl_target);\n    }\n\n    buffer_pos += size;\n}'
+STREAM_UNMAP_INSERT = 'void OGLStreamBuffer::Unmap(GLsizeiptr size) {\n    ASSERT(size <= mapped_size);\n\n#ifdef __EMSCRIPTEN__\n    if (size > 0) {\n        // Upload the staged chunk, restoring the previous binding\n        // so the OpenGLState tracker stays in sync.\n        GLenum binding_query = 0;\n        switch (gl_target) {\n        case GL_ARRAY_BUFFER:\n            binding_query = GL_ARRAY_BUFFER_BINDING;\n            break;\n        case GL_ELEMENT_ARRAY_BUFFER:\n            binding_query = GL_ELEMENT_ARRAY_BUFFER_BINDING;\n            break;\n        case GL_UNIFORM_BUFFER:\n            binding_query = GL_UNIFORM_BUFFER_BINDING;\n            break;\n        default:\n            break;\n        }\n        GLint prev_binding = 0;\n        if (binding_query != 0) {\n            glGetIntegerv(binding_query, &prev_binding);\n        }\n        glBindBuffer(gl_target, gl_buffer.handle);\n        glBufferSubData(gl_target, buffer_pos, size, staging.data() + buffer_pos);\n        if (binding_query != 0) {\n            glBindBuffer(gl_target, static_cast<GLuint>(prev_binding));\n        }\n    }\n#else\n    if (!coherent && size > 0) {\n        glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);\n    }\n\n    if (!persistent) {\n        glUnmapBuffer(gl_target);\n    }\n#endif\n\n    buffer_pos += size;\n}'
+STREAM_UNMAP_MARKER = 'Upload the staged chunk'
+
+
 
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
@@ -1530,6 +1575,25 @@ def main() -> int:
     ok = patch_file(root / "src" / "video_core" / "renderer_opengl" / "gl_resource_manager.cpp",
                     RES_TEX_1D_ANCHOR, RES_TEX_1D_INSERT, RES_TEX_1D_MARKER,
                     "no glTexStorage1D") and ok
+    gl_stream_buffer_h = (root / "src" / "video_core" / "renderer_opengl" /
+                          "gl_stream_buffer.h")
+    gl_stream_buffer_cpp = (root / "src" / "video_core" / "renderer_opengl" /
+                            "gl_stream_buffer.cpp")
+    for path, anchor, insert, marker, label in [
+        (gl_stream_buffer_h, STREAM_INCLUDE_ANCHOR, STREAM_INCLUDE_INSERT,
+         STREAM_INCLUDE_MARKER, "stream buffer vector include"),
+        (gl_stream_buffer_h, STREAM_MEMBER_ANCHOR, STREAM_MEMBER_INSERT,
+         STREAM_MEMBER_MARKER, "stream buffer staging member"),
+        (gl_stream_buffer_cpp, STREAM_CTOR_STORAGE_ANCHOR, STREAM_CTOR_STORAGE_INSERT,
+         STREAM_CTOR_STORAGE_MARKER, "no buffer storage on Emscripten"),
+        (gl_stream_buffer_cpp, STREAM_CTOR_STAGING_ANCHOR, STREAM_CTOR_STAGING_INSERT,
+         STREAM_CTOR_STAGING_MARKER, "stream buffer staging resize"),
+        (gl_stream_buffer_cpp, STREAM_MAP_ANCHOR, STREAM_MAP_INSERT,
+         STREAM_MAP_MARKER, "stream buffer Map staging"),
+        (gl_stream_buffer_cpp, STREAM_UNMAP_ANCHOR, STREAM_UNMAP_INSERT,
+         STREAM_UNMAP_MARKER, "stream buffer Unmap upload"),
+    ]:
+        ok = patch_file(path, anchor, insert, marker, label) and ok
     return 0 if ok else 1
 
 
