@@ -24,10 +24,10 @@ index 7766b23..04a9d4e 100644
  
  OpenGLCursorRenderer::~OpenGLCursorRenderer() {
 diff --git a/src/video_core/renderer_opengl/gl_blit_helper.cpp b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-index d8d8f03..15d1a31 100644
+index d8d8f03..a26da1a 100644
 --- a/src/video_core/renderer_opengl/gl_blit_helper.cpp
 +++ b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-@@ -2,6 +2,8 @@
+@@ -2,10 +2,13 @@
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
  
@@ -36,7 +36,12 @@ index d8d8f03..15d1a31 100644
  #include "common/scope_exit.h"
  #include "common/settings.h"
  #include "video_core/rasterizer_cache/pixel_format.h"
-@@ -45,12 +47,110 @@ OGLSampler CreateSampler(GLenum filter) {
+ #include "video_core/renderer_opengl/gl_blit_helper.h"
++#include "video_core/renderer_opengl/gl_perf_counters.h"
+ #include "video_core/renderer_opengl/gl_driver.h"
+ #include "video_core/renderer_opengl/gl_state.h"
+ #include "video_core/renderer_opengl/gl_texture_runtime.h"
+@@ -45,12 +48,110 @@ OGLSampler CreateSampler(GLenum filter) {
      return sampler;
  }
  
@@ -149,7 +154,7 @@ index d8d8f03..15d1a31 100644
      return program;
  }
  
-@@ -121,8 +221,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -121,8 +222,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
          glActiveTexture(GL_TEXTURE1);
  
          if (multisample) {
@@ -161,7 +166,7 @@ index d8d8f03..15d1a31 100644
  
          } else {
              glTexStorage2D(textarget, 1, GL_DEPTH24_STENCIL8, temp_extent.width,
-@@ -137,9 +240,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -137,9 +241,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
  
      glActiveTexture(GL_TEXTURE1);
      if (!use_texture_view) {
@@ -174,7 +179,7 @@ index d8d8f03..15d1a31 100644
      }
      glTexParameteri(textarget, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
  
-@@ -281,9 +387,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
+@@ -281,9 +388,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
      auto LUMAD = setup_temp_tex(GL_R16F, GL_RED, temp_rect.GetWidth(), temp_rect.GetHeight());
  
      // Copy to SRC
@@ -187,7 +192,7 @@ index d8d8f03..15d1a31 100644
  
      state.texture_units[0].texture_2d = SRC.tex.handle;
      state.texture_units[1].texture_2d = LUMAD.tex.handle;
-@@ -333,7 +442,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -333,7 +443,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
      SCOPE_EXIT({ prev_state.Apply(); });
      state.texture_units[0].texture_2d = surface.Handle(0);
      state.texture_units[0].target = GL_TEXTURE_2D;
@@ -196,7 +201,7 @@ index d8d8f03..15d1a31 100644
      SetParams(xbrz_program, surface.RealExtent(false), blit.src_rect);
      Draw(xbrz_program, surface.Handle(), draw_fbo.handle, blit.dst_level, blit.dst_rect);
  }
-@@ -349,13 +458,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -349,13 +459,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
  
  void BlitHelper::SetParams(OGLProgram& program, const VideoCore::Extent& src_extent,
                             Common::Rectangle<u32> src_rect) {
@@ -215,11 +220,50 @@ index d8d8f03..15d1a31 100644
  }
  
  void BlitHelper::Draw(OGLProgram& program, GLuint dst_tex, GLuint dst_fbo, u32 dst_level,
+@@ -374,6 +484,7 @@ void BlitHelper::Draw(OGLProgram& program, GLuint dst_tex, GLuint dst_fbo, u32 d
+                            dst_level);
+     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, textarget, 0, 0);
+ 
++    ++Perf::blits;
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+ }
+ 
+diff --git a/src/video_core/renderer_opengl/gl_perf_counters.h b/src/video_core/renderer_opengl/gl_perf_counters.h
+new file mode 100644
+index 0000000..8e88d7e
+--- /dev/null
++++ b/src/video_core/renderer_opengl/gl_perf_counters.h
+@@ -0,0 +1,17 @@
++// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
++#pragma once
++
++// Temporary diagnostic counters for the WebGL2 port (stage 11):
++// retro_run beacons per-frame averages into the diagnostics
++// export so a slow scene can be attributed to draw calls,
++// blits, buffer uploads, texture uploads or shader compiles.
++namespace OpenGL::Perf {
++inline unsigned long long draws = 0;
++inline unsigned long long blits = 0;
++inline unsigned long long stream_upload_bytes = 0;
++inline unsigned long long texture_upload_bytes = 0;
++inline unsigned long long programs_linked = 0;
++} // namespace OpenGL::Perf
 diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
-index 4cc7777..bbc24f2 100644
+index 4cc7777..3707e64 100644
 --- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
 +++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
-@@ -30,9 +30,16 @@ using VideoCore::SurfaceType;
+@@ -10,6 +10,7 @@
+ #include "common/microprofile.h"
+ #include "core/loader/loader.h"
+ #include "video_core/pica/pica_core.h"
++#include "video_core/renderer_opengl/gl_perf_counters.h"
+ #include "video_core/renderer_opengl/gl_rasterizer.h"
+ #include "video_core/renderer_opengl/pica_to_gl.h"
+ #include "video_core/renderer_opengl/renderer_opengl.h"
+@@ -30,9 +31,16 @@ using VideoCore::SurfaceType;
  using namespace Common::Literals;
  using namespace Pica::Shader::Generator;
  
@@ -236,7 +280,7 @@ index 4cc7777..bbc24f2 100644
  constexpr std::size_t TEXTURE_BUFFER_SIZE = 2_MiB;
  
  GLenum MakePrimitiveMode(Pica::PipelineRegs::TriangleTopology topology) {
-@@ -65,6 +72,14 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
+@@ -65,6 +73,14 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
  }
  
  [[nodiscard]] GLsizeiptr TextureBufferSize(const Driver& driver, bool is_lf) {
@@ -251,7 +295,7 @@ index 4cc7777..bbc24f2 100644
      // Use the smallest texel size from the texel views
      // which corresponds to GL_RG32F
      GLint max_texel_buffer_size;
-@@ -77,6 +92,7 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
+@@ -77,6 +93,7 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
      }
  
      return candidate;
@@ -259,7 +303,7 @@ index 4cc7777..bbc24f2 100644
  }
  
  } // Anonymous namespace
-@@ -151,12 +167,33 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+@@ -151,12 +168,33 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
      state.texture_buffer_lut_rg.texture_buffer = texture_buffer_lut_rg.handle;
      state.texture_buffer_lut_rgba.texture_buffer = texture_buffer_lut_rgba.handle;
      state.Apply();
@@ -293,7 +337,7 @@ index 4cc7777..bbc24f2 100644
  
      // Bind index buffer for hardware shader path
      state.draw.vertex_array = hw_vao.handle;
-@@ -165,9 +202,15 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+@@ -165,9 +203,15 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
  
      glEnable(GL_BLEND);
  
@@ -309,7 +353,7 @@ index 4cc7777..bbc24f2 100644
  }
  
  RasterizerOpenGL::~RasterizerOpenGL() = default;
-@@ -533,6 +576,29 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+@@ -533,6 +577,30 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
              memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
                                        regs.pipeline.index_array.offset);
          std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
@@ -332,6 +376,7 @@ index 4cc7777..bbc24f2 100644
 +        }
 +        index_buffer.Unmap(index_buffer_size);
 +
++        ++Perf::draws;
 +        glDrawElements(primitive_mode, regs.pipeline.num_vertices,
 +                       index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
 +                       reinterpret_cast<const void*>(buffer_offset));
@@ -339,15 +384,25 @@ index 4cc7777..bbc24f2 100644
          std::memcpy(buffer_ptr, index_data, index_buffer_size);
          index_buffer.Unmap(index_buffer_size);
  
-@@ -542,6 +608,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+@@ -542,7 +610,9 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
                                        index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                        reinterpret_cast<const void*>(buffer_offset),
                                        -static_cast<GLint>(vertex_array_info.vs_input_index_min));
 +#endif
      } else {
++        ++Perf::draws;
          glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
      }
-@@ -921,6 +988,37 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
+     return true;
+@@ -661,6 +731,7 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
+             std::memcpy(vbo, vertex_batch.data() + base_vertex, vertex_size);
+             vertex_buffer.Unmap(vertex_size);
+ 
++            ++Perf::draws;
+             glDrawArrays(GL_TRIANGLES, static_cast<GLint>(offset / sizeof(HardwareVertex)),
+                          static_cast<GLsizei>(vertices));
+         }
+@@ -921,6 +992,37 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
      return true;
  }
  
@@ -385,7 +440,7 @@ index 4cc7777..bbc24f2 100644
  void RasterizerOpenGL::SyncAndUploadLUTsLF() {
      constexpr std::size_t max_size =
          sizeof(Common::Vec2f) * 256 * Pica::LightingRegs::NumLightingSampler +
-@@ -931,9 +1029,28 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+@@ -931,9 +1033,28 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
      }
  
      std::size_t bytes_used = 0;
@@ -414,7 +469,7 @@ index 4cc7777..bbc24f2 100644
  
      if (invalidate) {
          pica.lighting.lut_dirty = pica.lighting.LutAllDirty;
-@@ -968,7 +1085,13 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+@@ -968,7 +1089,13 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
          pica.fog.lut_dirty = false;
      }
  
@@ -428,7 +483,7 @@ index 4cc7777..bbc24f2 100644
  }
  
  void RasterizerOpenGL::SyncAndUploadLUTs() {
-@@ -982,8 +1105,25 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
+@@ -982,8 +1109,25 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
      }
  
      std::size_t bytes_used = 0;
@@ -454,7 +509,7 @@ index 4cc7777..bbc24f2 100644
  
      if (invalidate) {
          pica.proctex.table_dirty = pica.proctex.TableAllDirty;
-@@ -1041,7 +1181,15 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
+@@ -1041,7 +1185,15 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
  
      pica.proctex.table_dirty = 0;
  
@@ -505,10 +560,10 @@ index 411b762..f72c98b 100644
          res.use_clip_planes = profile.has_clip_planes;
          res.use_geometry_shader = use_geometry_shader;
 diff --git a/src/video_core/renderer_opengl/gl_shader_util.cpp b/src/video_core/renderer_opengl/gl_shader_util.cpp
-index 8f02213..093b6c8 100644
+index 8f02213..07fe4d5 100644
 --- a/src/video_core/renderer_opengl/gl_shader_util.cpp
 +++ b/src/video_core/renderer_opengl/gl_shader_util.cpp
-@@ -6,6 +6,9 @@
+@@ -6,14 +6,240 @@
  #include <string>
  #include <vector>
  #include <glad/glad.h>
@@ -516,9 +571,10 @@ index 8f02213..093b6c8 100644
 +#include <emscripten.h>
 +#endif
  #include "common/assert.h"
++#include "video_core/renderer_opengl/gl_perf_counters.h"
  #include "common/logging/log.h"
  #include "video_core/renderer_opengl/gl_shader_util.h"
-@@ -13,7 +16,229 @@
+ #include "video_core/renderer_opengl/gl_vars.h"
  
  namespace OpenGL {
  
@@ -748,7 +804,7 @@ index 8f02213..093b6c8 100644
      std::string preamble;
      if (GLES) {
          preamble = R"(#version 320 es
-@@ -26,6 +251,20 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
+@@ -26,6 +252,20 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
  #extension GL_EXT_clip_cull_distance : enable
  #endif // defined(GL_EXT_clip_cull_distance)
  )";
@@ -769,7 +825,7 @@ index 8f02213..093b6c8 100644
      } else {
          preamble = "#version 430 core\n";
      }
-@@ -63,6 +302,26 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
+@@ -63,6 +303,26 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
      GLint result = GL_FALSE;
      GLint info_log_length;
      glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);
@@ -796,7 +852,15 @@ index 8f02213..093b6c8 100644
      glGetShaderiv(shader_id, GL_INFO_LOG_LENGTH, &info_log_length);
  
      if (info_log_length > 1) {
-@@ -107,6 +366,26 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
+@@ -85,6 +345,7 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
+ 
+ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
+                    const std::string& debug_name) {
++    ++Perf::programs_linked;
+     // Link the program
+     LOG_DEBUG(Render_OpenGL, "Linking program...");
+ 
+@@ -107,6 +368,26 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
      GLint result = GL_FALSE;
      GLint info_log_length;
      glGetProgramiv(program_id, GL_LINK_STATUS, &result);
@@ -823,7 +887,7 @@ index 8f02213..093b6c8 100644
      glGetProgramiv(program_id, GL_INFO_LOG_LENGTH, &info_log_length);
  
      if (info_log_length > 1) {
-@@ -128,6 +407,53 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
+@@ -128,6 +409,53 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
          }
      }
  
@@ -932,10 +996,18 @@ index 4f41499..c59e372 100644
      // Framebuffer
      if (draw.read_framebuffer != cur_state.draw.read_framebuffer) {
 diff --git a/src/video_core/renderer_opengl/gl_stream_buffer.cpp b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
-index aac24a4..47411da 100644
+index aac24a4..16b070f 100644
 --- a/src/video_core/renderer_opengl/gl_stream_buffer.cpp
 +++ b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
-@@ -24,7 +24,12 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
+@@ -6,6 +6,7 @@
+ #include "common/assert.h"
+ #include "common/microprofile.h"
+ #include "video_core/renderer_opengl/gl_driver.h"
++#include "video_core/renderer_opengl/gl_perf_counters.h"
+ #include "video_core/renderer_opengl/gl_stream_buffer.h"
+ 
+ MICROPROFILE_DEFINE(OpenGL_StreamBuffer, "OpenGL", "Stream Buffer Orphaning",
+@@ -24,7 +25,12 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
          allocate_size *= 2;
      }
  
@@ -948,7 +1020,7 @@ index aac24a4..47411da 100644
          persistent = true;
          coherent = prefer_coherent;
          GLbitfield flags =
-@@ -35,6 +40,11 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
+@@ -35,6 +41,11 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
      } else {
          glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);
      }
@@ -960,7 +1032,7 @@ index aac24a4..47411da 100644
  }
  
  OGLStreamBuffer::~OGLStreamBuffer() {
-@@ -72,6 +82,14 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
+@@ -72,6 +83,14 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
          }
      }
  
@@ -975,7 +1047,7 @@ index aac24a4..47411da 100644
      if (invalidate || !persistent) {
          MICROPROFILE_SCOPE(OpenGL_StreamBuffer);
          GLbitfield flags = GL_MAP_WRITE_BIT | (persistent ? GL_MAP_PERSISTENT_BIT : 0) |
-@@ -83,11 +101,41 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
+@@ -83,11 +102,42 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
      }
  
      return std::make_tuple(mapped_ptr + buffer_pos - mapped_offset, buffer_pos, invalidate);
@@ -1008,6 +1080,7 @@ index aac24a4..47411da 100644
 +            glGetIntegerv(binding_query, &prev_binding);
 +        }
 +        glBindBuffer(gl_target, gl_buffer.handle);
++        Perf::stream_upload_bytes += size;
 +        glBufferSubData(gl_target, buffer_pos, size, staging.get() + buffer_pos);
 +        if (binding_query != 0) {
 +            glBindBuffer(gl_target, static_cast<GLuint>(prev_binding));
@@ -1017,7 +1090,7 @@ index aac24a4..47411da 100644
      if (!coherent && size > 0) {
          glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);
      }
-@@ -95,6 +143,7 @@ void OGLStreamBuffer::Unmap(GLsizeiptr size) {
+@@ -95,6 +145,7 @@ void OGLStreamBuffer::Unmap(GLsizeiptr size) {
      if (!persistent) {
          glUnmapBuffer(gl_target);
      }
@@ -1051,10 +1124,18 @@ index 8b3e29f..2b6413d 100644
  
  } // namespace OpenGL
 diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.cpp b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
-index 5ccfe01..d203527 100644
+index 5ccfe01..9873d9e 100644
 --- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
 +++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
-@@ -100,8 +100,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
+@@ -7,6 +7,7 @@
+ #include "video_core/custom_textures/material.h"
+ #include "video_core/renderer_base.h"
+ #include "video_core/renderer_opengl/gl_driver.h"
++#include "video_core/renderer_opengl/gl_perf_counters.h"
+ #include "video_core/renderer_opengl/gl_state.h"
+ #include "video_core/renderer_opengl/gl_texture_mailbox.h"
+ #include "video_core/renderer_opengl/gl_texture_runtime.h"
+@@ -100,8 +101,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
      if (samples > 1) {
          ASSERT(target == GL_TEXTURE_2D);
          glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture.handle);
@@ -1066,7 +1147,7 @@ index 5ccfe01..d203527 100644
      } else {
          glBindTexture(target, texture.handle);
          glTexStorage2D(target, levels, tuple.internal_format, width, height);
-@@ -112,7 +115,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
+@@ -112,7 +116,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
      glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
  
      if (!debug_name.empty()) {
@@ -1078,7 +1159,7 @@ index 5ccfe01..d203527 100644
      }
  
      return texture;
-@@ -233,17 +240,23 @@ bool TextureRuntime::ClearTextureWithoutFbo(Surface& surface,
+@@ -233,17 +241,23 @@ bool TextureRuntime::ClearTextureWithoutFbo(Surface& surface,
      default:
          UNREACHABLE_MSG("Unknown surface type {}", surface.type);
      }
@@ -1102,7 +1183,7 @@ index 5ccfe01..d203527 100644
      }
      return true;
  }
-@@ -315,10 +328,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+@@ -315,10 +329,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
          dest.texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
  
      for (const auto& copy : copies) {
@@ -1116,7 +1197,7 @@ index 5ccfe01..d203527 100644
      }
      return true;
  }
-@@ -450,8 +466,11 @@ GLuint Surface::CopyHandle() noexcept {
+@@ -450,8 +467,11 @@ GLuint Surface::CopyHandle() noexcept {
      for (u32 level = 0; level < levels; level++) {
          const u32 width = GetScaledWidth() >> level;
          const u32 height = GetScaledHeight() >> level;
@@ -1128,7 +1209,16 @@ index 5ccfe01..d203527 100644
      }
  
      return copy_texture.handle;
-@@ -591,10 +610,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -470,6 +490,8 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
+     glActiveTexture(TEMP_UNIT);
+     glBindTexture(GL_TEXTURE_2D, Handle(0));
+ 
++    Perf::texture_upload_bytes +=
++        static_cast<unsigned long long>(unscaled_width) * unscaled_height * 4;
+     glTexSubImage2D(GL_TEXTURE_2D, upload.texture_level, upload.texture_rect.left,
+                     upload.texture_rect.bottom, unscaled_width, unscaled_height, tuple.format,
+                     tuple.type, staging.mapped.data());
+@@ -591,10 +613,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
      const bool has_sub_image = driver->HasArbGetTextureSubImage();
      if (has_sub_image) {
          const GLsizei buf_size = static_cast<GLsizei>(staging.mapped.size());
@@ -1142,7 +1232,7 @@ index 5ccfe01..d203527 100644
          return true;
      } else if (is_full_download) {
          // This should only trigger for full texture downloads in oldish intel drivers
-@@ -604,8 +626,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -604,8 +629,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
          state.texture_units[0].target = GL_TEXTURE_2D;
          state.Apply();
  
@@ -1154,7 +1244,7 @@ index 5ccfe01..d203527 100644
  
          return true;
      }
-@@ -728,10 +753,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
+@@ -728,10 +756,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
      state.Apply();
  
      if (shadow_rendering) {
