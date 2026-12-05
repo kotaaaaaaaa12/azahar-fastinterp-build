@@ -158,6 +158,25 @@ Patches:
     LoadShader/LoadProgram beacon SHADERFAIL-<type>/LINKFAIL on
     failure so the next device run shows whether any shader still
     fails (Azahar's own log is not captured by the frontend).
+21. GL port, stage 1, round 5. The round-4 core passed renderer
+    construction, loaded the game and ran frames, then trapped in
+    OpenGLState::Apply (54 call_indirect, matching the local
+    object): the game set shadow texture state and Apply called
+    glBindImageTexture, which WebGL2 does not provide. The
+    SHADERFAIL beacons showed vertex shaders still failing: the
+    fullscreen-triangle helper redeclares gl_PerVertex, which
+    GLSL ES 3.00 forbids. Fixes: strip gl_PerVertex blocks in the
+    shader rewrite; skip glBindImageTexture (shadow programs do
+    not compile in ES 3.00 anyway); replace the indexed draw's
+    glDrawRangeElementsBaseVertex with index rebasing +
+    glDrawElements; guard the remaining ES 3.1+/desktop-only
+    entry points reachable in the draw/texture paths
+    (glCopyImageSubData, glClearTexSubImage, glGetTexImage,
+    glGetTextureSubImage, glFramebufferParameteri,
+    glTexStorage1D, glTexStorage2DMultisample) so they cannot
+    trap; shader fail beacons now carry the shader debug name.
+    The guarded copies/clears/downloads are skipped, not emulated
+    yet, so some texture content may be stale.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -637,6 +656,8 @@ GLSL_ADAPT_INSERT = r"""#ifdef __EMSCRIPTEN__
 //    fragment output locations stay.
 //  - Default-precision statements for samplerBuffer / uimage2D (types
 //    ES 3.00 does not have) are retargeted to sampler2D / dropped.
+//  - gl_PerVertex block redeclarations are dropped; ES 3.00 does
+//    not allow them.
 // Only the exact shapes the shader generators emit are handled.
 static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool is_fragment) {
     std::string source{source_view};
@@ -691,6 +712,23 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool 
     replace_all("precision mediump samplerBuffer;", "precision mediump sampler2D;");
     replace_all("precision highp uimage2D;", "");
     replace_all("precision mediump uimage2D;", "");
+
+    // GLSL ES 3.00 does not allow redeclaring the gl_PerVertex block
+    // (the fullscreen-triangle helper shader does); drop the block.
+    for (std::size_t pos = 0; (pos = source.find("gl_PerVertex", pos)) != std::string::npos;) {
+        std::size_t begin = pos;
+        if (begin >= 4 && source.compare(begin - 4, 4, "out ") == 0) {
+            begin -= 4;
+        } else if (begin >= 3 && source.compare(begin - 3, 3, "in ") == 0) {
+            begin -= 3;
+        }
+        const std::size_t end = source.find("};", pos);
+        if (end == std::string::npos) {
+            break;
+        }
+        source.erase(begin, end + 2 - begin);
+        pos = begin;
+    }
 
     const auto is_ident_char = [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -1202,15 +1240,22 @@ SHADER_FAIL_ANCHOR = "    glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);"
 SHADER_FAIL_INSERT = """    glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);
 #ifdef __EMSCRIPTEN__
     if (result == GL_FALSE) {
+        std::string beacon_name = "SHADERFAIL-" + std::to_string(static_cast<int>(type)) + "-";
+        for (char c : debug_name) {
+            beacon_name += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                   (c >= '0' && c <= '9') || c == '_' || c == '-'
+                               ? c
+                               : '_';
+        }
         EM_ASM(
             {
                 try {
-                    fetch('/heapchk/SHADERFAIL-' + $0 + '/0', {keepalive : true})
+                    fetch('/heapchk/' + UTF8ToString($0) + '/0', {keepalive : true})
                         .catch(function() {});
                 } catch (e) {
                 }
             },
-            static_cast<int>(type));
+            beacon_name.c_str());
     }
 #endif"""
 SHADER_FAIL_MARKER = "SHADERFAIL-"
@@ -1219,15 +1264,85 @@ LINK_FAIL_ANCHOR = "    glGetProgramiv(program_id, GL_LINK_STATUS, &result);"
 LINK_FAIL_INSERT = """    glGetProgramiv(program_id, GL_LINK_STATUS, &result);
 #ifdef __EMSCRIPTEN__
     if (result == GL_FALSE) {
-        EM_ASM({
-            try {
-                fetch('/heapchk/LINKFAIL/0', {keepalive : true}).catch(function() {});
-            } catch (e) {
-            }
-        });
+        std::string beacon_name = "LINKFAIL-";
+        for (char c : debug_name) {
+            beacon_name += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                   (c >= '0' && c <= '9') || c == '_' || c == '-'
+                               ? c
+                               : '_';
+        }
+        EM_ASM(
+            {
+                try {
+                    fetch('/heapchk/' + UTF8ToString($0) + '/0', {keepalive : true})
+                        .catch(function() {});
+                } catch (e) {
+                }
+            },
+            beacon_name.c_str());
     }
 #endif"""
 LINK_FAIL_MARKER = "LINKFAIL"
+
+# 21. Round 5: shadow image guard, base-vertex draw fallback,
+# guards for ES 3.1+/desktop-only entry points (see docstring).
+
+SHADOW_IMAGE_ANCHOR = '    // Shadow Images\n    if (image_shadow_buffer != cur_state.image_shadow_buffer) {\n        glBindImageTexture(ImageUnits::ShadowBuffer, image_shadow_buffer, 0, GL_FALSE, 0,\n                           GL_READ_WRITE, GL_R32UI);\n    }\n\n    if (image_shadow_texture_px != cur_state.image_shadow_texture_px) {\n        glBindImageTexture(ImageUnits::ShadowTexturePX, image_shadow_texture_px, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_nx != cur_state.image_shadow_texture_nx) {\n        glBindImageTexture(ImageUnits::ShadowTextureNX, image_shadow_texture_nx, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_py != cur_state.image_shadow_texture_py) {\n        glBindImageTexture(ImageUnits::ShadowTexturePY, image_shadow_texture_py, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_ny != cur_state.image_shadow_texture_ny) {\n        glBindImageTexture(ImageUnits::ShadowTextureNY, image_shadow_texture_ny, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_pz != cur_state.image_shadow_texture_pz) {\n        glBindImageTexture(ImageUnits::ShadowTexturePZ, image_shadow_texture_pz, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_nz != cur_state.image_shadow_texture_nz) {\n        glBindImageTexture(ImageUnits::ShadowTextureNZ, image_shadow_texture_nz, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }'
+SHADOW_IMAGE_INSERT = '// WebGL2 has no image units; shadow sampling is unavailable\n#ifndef __EMSCRIPTEN__\n    // Shadow Images\n    if (image_shadow_buffer != cur_state.image_shadow_buffer) {\n        glBindImageTexture(ImageUnits::ShadowBuffer, image_shadow_buffer, 0, GL_FALSE, 0,\n                           GL_READ_WRITE, GL_R32UI);\n    }\n\n    if (image_shadow_texture_px != cur_state.image_shadow_texture_px) {\n        glBindImageTexture(ImageUnits::ShadowTexturePX, image_shadow_texture_px, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_nx != cur_state.image_shadow_texture_nx) {\n        glBindImageTexture(ImageUnits::ShadowTextureNX, image_shadow_texture_nx, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_py != cur_state.image_shadow_texture_py) {\n        glBindImageTexture(ImageUnits::ShadowTexturePY, image_shadow_texture_py, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_ny != cur_state.image_shadow_texture_ny) {\n        glBindImageTexture(ImageUnits::ShadowTextureNY, image_shadow_texture_ny, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_pz != cur_state.image_shadow_texture_pz) {\n        glBindImageTexture(ImageUnits::ShadowTexturePZ, image_shadow_texture_pz, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n\n    if (image_shadow_texture_nz != cur_state.image_shadow_texture_nz) {\n        glBindImageTexture(ImageUnits::ShadowTextureNZ, image_shadow_texture_nz, 0, GL_FALSE, 0,\n                           GL_READ_ONLY, GL_R32UI);\n    }\n#endif'
+SHADOW_IMAGE_MARKER = 'WebGL2 has no image units; shadow sampling is unavailable'
+
+DRAW_BASE_VERTEX_ANCHOR = '        std::memcpy(buffer_ptr, index_data, index_buffer_size);\n        index_buffer.Unmap(index_buffer_size);\n\n        glDrawRangeElementsBaseVertex(primitive_mode, vertex_array_info.vs_input_index_min,\n                                      vertex_array_info.vs_input_index_max,\n                                      regs.pipeline.num_vertices,\n                                      index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,\n                                      reinterpret_cast<const void*>(buffer_offset),\n                                      -static_cast<GLint>(vertex_array_info.vs_input_index_min));\n    } else {'
+DRAW_BASE_VERTEX_INSERT = '        std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);\n#ifdef __EMSCRIPTEN__\n        // WebGL2 has no base-vertex draw; rebase the indices to zero\n        // while copying (the vertex buffer starts at\n        // vs_input_index_min) and use a plain indexed draw.\n        if (index_u16) {\n            const u16* src = reinterpret_cast<const u16*>(index_data);\n            u16* dst = reinterpret_cast<u16*>(buffer_ptr);\n            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {\n                dst[i] = static_cast<u16>(src[i] - vertex_array_info.vs_input_index_min);\n            }\n        } else {\n            const u8* src = index_data;\n            u8* dst = buffer_ptr;\n            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {\n                dst[i] = static_cast<u8>(src[i] - vertex_array_info.vs_input_index_min);\n            }\n        }\n        index_buffer.Unmap(index_buffer_size);\n\n        glDrawElements(primitive_mode, regs.pipeline.num_vertices,\n                       index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,\n                       reinterpret_cast<const void*>(buffer_offset));\n#else\n        std::memcpy(buffer_ptr, index_data, index_buffer_size);\n        index_buffer.Unmap(index_buffer_size);\n\n        glDrawRangeElementsBaseVertex(primitive_mode, vertex_array_info.vs_input_index_min,\n                                      vertex_array_info.vs_input_index_max,\n                                      regs.pipeline.num_vertices,\n                                      index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,\n                                      reinterpret_cast<const void*>(buffer_offset),\n                                      -static_cast<GLint>(vertex_array_info.vs_input_index_min));\n#endif'
+DRAW_BASE_VERTEX_MARKER = 'WebGL2 has no base-vertex draw'
+
+BLIT_DS_MS_ANCHOR = '            glTexStorage2DMultisample(textarget, source.sample_count, GL_DEPTH24_STENCIL8,\n                                      temp_extent.width, temp_extent.height, true);'
+BLIT_DS_MS_INSERT = '// no glTexStorage2DMultisample on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n            glTexStorage2DMultisample(textarget, source.sample_count, GL_DEPTH24_STENCIL8,\n                                      temp_extent.width, temp_extent.height, true);\n#endif'
+BLIT_DS_MS_MARKER = 'no glTexStorage2DMultisample on Emscripten (WebGL2)'
+
+BLIT_DS_COPY_ANCHOR = '        glCopyImageSubData(source.Handle(multisample ? 3 : 1), textarget, 0, copy.src_offset.x,\n                           copy.src_offset.y, 0, temp_tex.handle, textarget, 0, copy.src_offset.x,\n                           copy.src_offset.y, 0, copy.extent.width, copy.extent.height, 1);'
+BLIT_DS_COPY_INSERT = '// no glCopyImageSubData in DS conversion on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glCopyImageSubData(source.Handle(multisample ? 3 : 1), textarget, 0, copy.src_offset.x,\n                           copy.src_offset.y, 0, temp_tex.handle, textarget, 0, copy.src_offset.x,\n                           copy.src_offset.y, 0, copy.extent.width, copy.extent.height, 1);\n#endif'
+BLIT_DS_COPY_MARKER = 'no glCopyImageSubData in DS conversion on Emscripten (WebGL2)'
+
+BLIT_REFINE_COPY_ANCHOR = '    glCopyImageSubData(surface.Handle(0), GL_TEXTURE_2D, 0, blit.src_rect.left,\n                       blit.src_rect.bottom, 0, SRC.tex.handle, GL_TEXTURE_2D, 0, 0, 0, 0,\n                       src_width, src_height, 1);'
+BLIT_REFINE_COPY_INSERT = '// no glCopyImageSubData in refine blit on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n    glCopyImageSubData(surface.Handle(0), GL_TEXTURE_2D, 0, blit.src_rect.left,\n                       blit.src_rect.bottom, 0, SRC.tex.handle, GL_TEXTURE_2D, 0, 0, 0, 0,\n                       src_width, src_height, 1);\n#endif'
+BLIT_REFINE_COPY_MARKER = 'no glCopyImageSubData in refine blit on Emscripten (WebGL2)'
+
+TEX_MS_STORAGE_ANCHOR = '        glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, tuple.internal_format, width,\n                                  height, true);'
+TEX_MS_STORAGE_INSERT = '// no glTexStorage2DMultisample in MakeHandle on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, tuple.internal_format, width,\n                                  height, true);\n#endif'
+TEX_MS_STORAGE_MARKER = 'no glTexStorage2DMultisample in MakeHandle on Emscripten (WebGL2)'
+
+TEX_CLEAR_ANCHOR = '    glClearTexSubImage(surface.Handle(), clear.texture_level, clear.texture_rect.left,\n                       clear.texture_rect.bottom, clear.texture_layer,\n                       clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,\n                       type, &clear.value);'
+TEX_CLEAR_INSERT = '// no glClearTexSubImage on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n    glClearTexSubImage(surface.Handle(), clear.texture_level, clear.texture_rect.left,\n                       clear.texture_rect.bottom, clear.texture_layer,\n                       clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,\n                       type, &clear.value);\n#endif'
+TEX_CLEAR_MARKER = 'no glClearTexSubImage on Emscripten (WebGL2)'
+
+TEX_CLEAR_MS_ANCHOR = '        glClearTexSubImage(surface.Handle(3), clear.texture_level, clear.texture_rect.left,\n                           clear.texture_rect.bottom, clear.texture_layer,\n                           clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,\n                           type, &clear.value);'
+TEX_CLEAR_MS_INSERT = '// no glClearTexSubImage for MSAA on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glClearTexSubImage(surface.Handle(3), clear.texture_level, clear.texture_rect.left,\n                           clear.texture_rect.bottom, clear.texture_layer,\n                           clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,\n                           type, &clear.value);\n#endif'
+TEX_CLEAR_MS_MARKER = 'no glClearTexSubImage for MSAA on Emscripten (WebGL2)'
+
+TEX_COPY_ANCHOR = '        glCopyImageSubData(source.Handle(), src_textarget, copy.src_level, copy.src_offset.x,\n                           copy.src_offset.y, copy.src_layer, dest.Handle(), dest_textarget,\n                           copy.dst_level, copy.dst_offset.x, copy.dst_offset.y, copy.dst_layer,\n                           copy.extent.width, copy.extent.height, 1);'
+TEX_COPY_INSERT = '// no glCopyImageSubData in CopyTextures on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glCopyImageSubData(source.Handle(), src_textarget, copy.src_level, copy.src_offset.x,\n                           copy.src_offset.y, copy.src_layer, dest.Handle(), dest_textarget,\n                           copy.dst_level, copy.dst_offset.x, copy.dst_offset.y, copy.dst_layer,\n                           copy.extent.width, copy.extent.height, 1);\n#endif'
+TEX_COPY_MARKER = 'no glCopyImageSubData in CopyTextures on Emscripten (WebGL2)'
+
+TEX_COPY_HANDLE_ANCHOR = '        glCopyImageSubData(Handle(1), GL_TEXTURE_2D, level, 0, 0, 0, copy_texture.handle,\n                           GL_TEXTURE_2D, level, 0, 0, 0, width, height, 1);'
+TEX_COPY_HANDLE_INSERT = '// no glCopyImageSubData in CopyHandle on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glCopyImageSubData(Handle(1), GL_TEXTURE_2D, level, 0, 0, 0, copy_texture.handle,\n                           GL_TEXTURE_2D, level, 0, 0, 0, width, height, 1);\n#endif'
+TEX_COPY_HANDLE_MARKER = 'no glCopyImageSubData in CopyHandle on Emscripten (WebGL2)'
+
+TEX_DOWNLOAD_SUB_ANCHOR = '        glGetTextureSubImage(Handle(0), download.texture_level, download.texture_rect.left,\n                             download.texture_rect.bottom, 0, download.texture_rect.GetWidth(),\n                             download.texture_rect.GetHeight(), 1, tuple.format, tuple.type,\n                             buf_size, staging.mapped.data());'
+TEX_DOWNLOAD_SUB_INSERT = '// no glGetTextureSubImage on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glGetTextureSubImage(Handle(0), download.texture_level, download.texture_rect.left,\n                             download.texture_rect.bottom, 0, download.texture_rect.GetWidth(),\n                             download.texture_rect.GetHeight(), 1, tuple.format, tuple.type,\n                             buf_size, staging.mapped.data());\n#endif'
+TEX_DOWNLOAD_SUB_MARKER = 'no glGetTextureSubImage on Emscripten (WebGL2)'
+
+TEX_DOWNLOAD_FULL_ANCHOR = '        glGetTexImage(GL_TEXTURE_2D, download.texture_level, tuple.format, tuple.type,\n                      staging.mapped.data());'
+TEX_DOWNLOAD_FULL_INSERT = '// no glGetTexImage on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glGetTexImage(GL_TEXTURE_2D, download.texture_level, tuple.format, tuple.type,\n                      staging.mapped.data());\n#endif'
+TEX_DOWNLOAD_FULL_MARKER = 'no glGetTexImage on Emscripten (WebGL2)'
+
+TEX_FB_PARAM_ANCHOR = '        glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH,\n                                color->width * res_scale);\n        glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT,\n                                color->height * res_scale);'
+TEX_FB_PARAM_INSERT = '// no glFramebufferParameteri on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH,\n                                color->width * res_scale);\n        glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT,\n                                color->height * res_scale);\n#endif'
+TEX_FB_PARAM_MARKER = 'no glFramebufferParameteri on Emscripten (WebGL2)'
+
+RES_TEX_1D_ANCHOR = '        glTexStorage1D(target, levels, internalformat, width);'
+RES_TEX_1D_INSERT = '// no glTexStorage1D on Emscripten (WebGL2)\n#ifndef __EMSCRIPTEN__\n        glTexStorage1D(target, levels, internalformat, width);\n#endif'
+RES_TEX_1D_MARKER = 'no glTexStorage1D on Emscripten (WebGL2)'
+
 
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
@@ -1378,6 +1493,43 @@ def main() -> int:
                     SHADER_FAIL_MARKER, "shader compile failure beacon") and ok
     ok = patch_file(gl_shader_util_cpp, LINK_FAIL_ANCHOR, LINK_FAIL_INSERT,
                     LINK_FAIL_MARKER, "program link failure beacon") and ok
+    ok = patch_file(gl_state_cpp, SHADOW_IMAGE_ANCHOR, SHADOW_IMAGE_INSERT,
+                    SHADOW_IMAGE_MARKER, "no glBindImageTexture on Emscripten") and ok
+    ok = patch_file(gl_rasterizer_cpp, DRAW_BASE_VERTEX_ANCHOR, DRAW_BASE_VERTEX_INSERT,
+                    DRAW_BASE_VERTEX_MARKER, "indexed draw without base vertex") and ok
+    for anchor, insert, marker, label in [
+        (BLIT_DS_MS_ANCHOR, BLIT_DS_MS_INSERT, BLIT_DS_MS_MARKER,
+         "no multisample storage in DS conversion"),
+        (BLIT_DS_COPY_ANCHOR, BLIT_DS_COPY_INSERT, BLIT_DS_COPY_MARKER,
+         "no image copy in DS conversion"),
+        (BLIT_REFINE_COPY_ANCHOR, BLIT_REFINE_COPY_INSERT, BLIT_REFINE_COPY_MARKER,
+         "no image copy in refine blit"),
+    ]:
+        ok = patch_file(gl_blit_helper_cpp, anchor, insert, marker, label) and ok
+    gl_texture_runtime_cpp = (root / "src" / "video_core" / "renderer_opengl" /
+                              "gl_texture_runtime.cpp")
+    for anchor, insert, marker, label in [
+        (TEX_MS_STORAGE_ANCHOR, TEX_MS_STORAGE_INSERT, TEX_MS_STORAGE_MARKER,
+         "no multisample storage in MakeHandle"),
+        (TEX_CLEAR_ANCHOR, TEX_CLEAR_INSERT, TEX_CLEAR_MARKER,
+         "no glClearTexSubImage"),
+        (TEX_CLEAR_MS_ANCHOR, TEX_CLEAR_MS_INSERT, TEX_CLEAR_MS_MARKER,
+         "no glClearTexSubImage for MSAA"),
+        (TEX_COPY_ANCHOR, TEX_COPY_INSERT, TEX_COPY_MARKER,
+         "no image copy in CopyTextures"),
+        (TEX_COPY_HANDLE_ANCHOR, TEX_COPY_HANDLE_INSERT, TEX_COPY_HANDLE_MARKER,
+         "no image copy in CopyHandle"),
+        (TEX_DOWNLOAD_SUB_ANCHOR, TEX_DOWNLOAD_SUB_INSERT, TEX_DOWNLOAD_SUB_MARKER,
+         "no glGetTextureSubImage"),
+        (TEX_DOWNLOAD_FULL_ANCHOR, TEX_DOWNLOAD_FULL_INSERT, TEX_DOWNLOAD_FULL_MARKER,
+         "no glGetTexImage"),
+        (TEX_FB_PARAM_ANCHOR, TEX_FB_PARAM_INSERT, TEX_FB_PARAM_MARKER,
+         "no glFramebufferParameteri"),
+    ]:
+        ok = patch_file(gl_texture_runtime_cpp, anchor, insert, marker, label) and ok
+    ok = patch_file(root / "src" / "video_core" / "renderer_opengl" / "gl_resource_manager.cpp",
+                    RES_TEX_1D_ANCHOR, RES_TEX_1D_INSERT, RES_TEX_1D_MARKER,
+                    "no glTexStorage1D") and ok
     return 0 if ok else 1
 
 
