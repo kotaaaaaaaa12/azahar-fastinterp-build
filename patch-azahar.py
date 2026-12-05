@@ -133,6 +133,16 @@ Patches:
     triangle / blit / format-reinterpreter shaders use to pin
     uniform locations); locations then follow declaration order,
     which matches the order the helpers set them in.
+19. Skip glObjectLabel on Emscripten (GL port, stage 1, round 3).
+    The round-2 core trapped at the same place; identifying the
+    trapping function from the device stack trace against locally
+    built objects (OpenGL::Surface's constructor: ActiveTexture,
+    BindTexture, TexStorage2D, TexParameteri x3, ObjectLabel)
+    pinned it to MakeHandle in gl_texture_runtime.cpp, which
+    labels every allocated texture when a debug name is present.
+    glObjectLabel is KHR_debug (GL 4.3), not WebGL2, so its loaded
+    pointer is invalid and the call traps on the first surface
+    allocation inside renderer construction.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -1095,6 +1105,20 @@ BLIT_SETPARAMS_INSERT = """    SetProgramUniform2f(
                           static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));"""
 BLIT_SETPARAMS_MARKER = "SetProgramUniform2f(\n        program.handle, 0,"
 
+# 19. glObjectLabel is KHR_debug, not WebGL2; its pointer is invalid
+# and the call traps on the first surface allocation.
+OBJECT_LABEL_ANCHOR = """    if (!debug_name.empty()) {
+        glObjectLabel(GL_TEXTURE, texture.handle, debug_name.size(), debug_name.data());
+    }"""
+OBJECT_LABEL_INSERT = """    if (!debug_name.empty()) {
+#ifndef __EMSCRIPTEN__
+        // glObjectLabel (KHR_debug) does not exist in WebGL2; the
+        // loaded function pointer is invalid and calling it traps.
+        glObjectLabel(GL_TEXTURE, texture.handle, debug_name.size(), debug_name.data());
+#endif
+    }"""
+OBJECT_LABEL_MARKER = "glObjectLabel (KHR_debug) does not exist in WebGL2"
+
 
 def patch_file(path: Path, anchor: str, insert: str, marker: str, label: str) -> bool:
     src = path.read_text()
@@ -1234,6 +1258,9 @@ def main() -> int:
                     BLIT_XBRZ_MARKER, "blit xbrz uniform") and ok
     ok = patch_file(gl_blit_helper_cpp, BLIT_SETPARAMS_ANCHOR, BLIT_SETPARAMS_INSERT,
                     BLIT_SETPARAMS_MARKER, "blit SetParams uniforms") and ok
+    ok = patch_file(root / "src" / "video_core" / "renderer_opengl" / "gl_texture_runtime.cpp",
+                    OBJECT_LABEL_ANCHOR, OBJECT_LABEL_INSERT, OBJECT_LABEL_MARKER,
+                    "no glObjectLabel on Emscripten") and ok
     return 0 if ok else 1
 
 
