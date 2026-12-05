@@ -1,0 +1,1093 @@
+diff --git a/src/citra_libretro/input/mouse_tracker.cpp b/src/citra_libretro/input/mouse_tracker.cpp
+index 7766b23..04a9d4e 100644
+--- a/src/citra_libretro/input/mouse_tracker.cpp
++++ b/src/citra_libretro/input/mouse_tracker.cpp
+@@ -257,10 +257,16 @@ OpenGLCursorRenderer::OpenGLCursorRenderer() {
+ 
+     shader.Create(vertex.c_str(), fragment.c_str());
+ 
+-    auto positionVariable = (GLuint)glGetAttribLocation(shader.handle, "position");
+-    glEnableVertexAttribArray(positionVariable);
+-
+-    glVertexAttribPointer(positionVariable, 2, GL_FLOAT, GL_FALSE, 0, 0);
++    // When the shader failed to compile, the location is -1 and the
++    // (GLuint)-1 index makes Emscripten's GL layer throw instead of
++    // raising a GL error; skip the attribute setup in that case.
++    const GLint position_location = glGetAttribLocation(shader.handle, "position");
++    if (position_location >= 0) {
++        const auto positionVariable = static_cast<GLuint>(position_location);
++        glEnableVertexAttribArray(positionVariable);
++
++        glVertexAttribPointer(positionVariable, 2, GL_FLOAT, GL_FALSE, 0, 0);
++    }
+ }
+ 
+ OpenGLCursorRenderer::~OpenGLCursorRenderer() {
+diff --git a/src/video_core/renderer_opengl/gl_blit_helper.cpp b/src/video_core/renderer_opengl/gl_blit_helper.cpp
+index d8d8f03..40d730f 100644
+--- a/src/video_core/renderer_opengl/gl_blit_helper.cpp
++++ b/src/video_core/renderer_opengl/gl_blit_helper.cpp
+@@ -45,12 +45,41 @@ OGLSampler CreateSampler(GLenum filter) {
+     return sampler;
+ }
+ 
++// glProgramUniform* is OpenGL ES 3.1 and does not exist in WebGL2
++// (the loaded function pointer is invalid and calling it traps).
++// On Emscripten, bind the program and set the uniform the ES 3.00
++// way instead, restoring the previous binding afterwards so the
++// OpenGLState tracker is never desynced.
++static void SetProgramUniform2f(GLuint program, GLint location, GLfloat x, GLfloat y) {
++#ifdef __EMSCRIPTEN__
++    GLint previous = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
++    glUseProgram(program);
++    glUniform2f(location, x, y);
++    glUseProgram(static_cast<GLuint>(previous));
++#else
++    glProgramUniform2f(program, location, x, y);
++#endif
++}
++
++static void SetProgramUniform1f(GLuint program, GLint location, GLfloat x) {
++#ifdef __EMSCRIPTEN__
++    GLint previous = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
++    glUseProgram(program);
++    glUniform1f(location, x);
++    glUseProgram(static_cast<GLuint>(previous));
++#else
++    glProgramUniform1f(program, location, x);
++#endif
++}
++
+ OGLProgram CreateProgram(std::string_view frag, std::string_view debug_name) {
+     OGLProgram program;
+     program.SetDebugName(debug_name);
+     program.Create(HostShaders::FULL_SCREEN_TRIANGLE_VERT, frag);
+-    glProgramUniform2f(program.handle, 0, 1.f, 1.f);
+-    glProgramUniform2f(program.handle, 1, 0.f, 0.f);
++    SetProgramUniform2f(program.handle, 0, 1.f, 1.f);
++    SetProgramUniform2f(program.handle, 1, 0.f, 0.f);
+     return program;
+ }
+ 
+@@ -121,8 +150,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+         glActiveTexture(GL_TEXTURE1);
+ 
+         if (multisample) {
++// no glTexStorage2DMultisample on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+             glTexStorage2DMultisample(textarget, source.sample_count, GL_DEPTH24_STENCIL8,
+                                       temp_extent.width, temp_extent.height, true);
++#endif
+ 
+         } else {
+             glTexStorage2D(textarget, 1, GL_DEPTH24_STENCIL8, temp_extent.width,
+@@ -137,9 +169,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+ 
+     glActiveTexture(GL_TEXTURE1);
+     if (!use_texture_view) {
++// no glCopyImageSubData in DS conversion on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glCopyImageSubData(source.Handle(multisample ? 3 : 1), textarget, 0, copy.src_offset.x,
+                            copy.src_offset.y, 0, temp_tex.handle, textarget, 0, copy.src_offset.x,
+                            copy.src_offset.y, 0, copy.extent.width, copy.extent.height, 1);
++#endif
+     }
+     glTexParameteri(textarget, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+ 
+@@ -281,9 +316,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
+     auto LUMAD = setup_temp_tex(GL_R16F, GL_RED, temp_rect.GetWidth(), temp_rect.GetHeight());
+ 
+     // Copy to SRC
++// no glCopyImageSubData in refine blit on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+     glCopyImageSubData(surface.Handle(0), GL_TEXTURE_2D, 0, blit.src_rect.left,
+                        blit.src_rect.bottom, 0, SRC.tex.handle, GL_TEXTURE_2D, 0, 0, 0, 0,
+                        src_width, src_height, 1);
++#endif
+ 
+     state.texture_units[0].texture_2d = SRC.tex.handle;
+     state.texture_units[1].texture_2d = LUMAD.tex.handle;
+@@ -333,7 +371,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
+     SCOPE_EXIT({ prev_state.Apply(); });
+     state.texture_units[0].texture_2d = surface.Handle(0);
+     state.texture_units[0].target = GL_TEXTURE_2D;
+-    glProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));
++    SetProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));
+     SetParams(xbrz_program, surface.RealExtent(false), blit.src_rect);
+     Draw(xbrz_program, surface.Handle(), draw_fbo.handle, blit.dst_level, blit.dst_rect);
+ }
+@@ -349,13 +387,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
+ 
+ void BlitHelper::SetParams(OGLProgram& program, const VideoCore::Extent& src_extent,
+                            Common::Rectangle<u32> src_rect) {
+-    glProgramUniform2f(
++    SetProgramUniform2f(
+         program.handle, 0,
+         static_cast<float>(src_rect.right - src_rect.left) / static_cast<float>(src_extent.width),
+         static_cast<float>(src_rect.top - src_rect.bottom) / static_cast<float>(src_extent.height));
+-    glProgramUniform2f(program.handle, 1,
+-                       static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
+-                       static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));
++    SetProgramUniform2f(program.handle, 1,
++                          static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
++                          static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));
+ }
+ 
+ void BlitHelper::Draw(OGLProgram& program, GLuint dst_tex, GLuint dst_fbo, u32 dst_level,
+diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+index 4cc7777..84ebd70 100644
+--- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
++++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+@@ -30,9 +30,16 @@ using VideoCore::SurfaceType;
+ using namespace Common::Literals;
+ using namespace Pica::Shader::Generator;
+ 
++#ifdef __EMSCRIPTEN__
++// Halved for the iOS jetsam budget; chunk sizes stay well below.
++constexpr std::size_t VERTEX_BUFFER_SIZE = 8_MiB;
++constexpr std::size_t INDEX_BUFFER_SIZE = 1_MiB;
++constexpr std::size_t UNIFORM_BUFFER_SIZE = 4_MiB;
++#else
+ constexpr std::size_t VERTEX_BUFFER_SIZE = 16_MiB;
+ constexpr std::size_t INDEX_BUFFER_SIZE = 2_MiB;
+ constexpr std::size_t UNIFORM_BUFFER_SIZE = 8_MiB;
++#endif
+ constexpr std::size_t TEXTURE_BUFFER_SIZE = 2_MiB;
+ 
+ GLenum MakePrimitiveMode(Pica::PipelineRegs::TriangleTopology topology) {
+@@ -65,6 +72,14 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
+ }
+ 
+ [[nodiscard]] GLsizeiptr TextureBufferSize(const Driver& driver, bool is_lf) {
++#ifdef __EMSCRIPTEN__
++    // GL_MAX_TEXTURE_BUFFER_SIZE does not exist in WebGL2; the
++    // query would leave the value uninitialized. The LUT upload
++    // path does not use these buffers' storage anyway.
++    (void)driver;
++    (void)is_lf;
++    return 4096; // storage unused; see above
++#else
+     // Use the smallest texel size from the texel views
+     // which corresponds to GL_RG32F
+     GLint max_texel_buffer_size;
+@@ -77,6 +92,7 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
+     }
+ 
+     return candidate;
++#endif
+ }
+ 
+ } // Anonymous namespace
+@@ -151,12 +167,33 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+     state.texture_buffer_lut_rg.texture_buffer = texture_buffer_lut_rg.handle;
+     state.texture_buffer_lut_rgba.texture_buffer = texture_buffer_lut_rgba.handle;
+     state.Apply();
++#ifdef __EMSCRIPTEN__
++    // WebGL2 has no texture buffers: allocate the LUTs as regular 2D
++    // float textures (4096 texels per row, matching the shader source
++    // rewrite in gl_shader_util.cpp). state.Apply() above bound the
++    // handles as GL_TEXTURE_2D at units 3-5 (see gl_state.cpp); the
++    // Sync functions upload the staged LUT data into them.
++    const auto allocate_lut_texture = [](GLenum internal_format, GLenum format) {
++        glTexImage2D(GL_TEXTURE_2D, 0, internal_format, 4096, 64, 0, format, GL_FLOAT, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    };
++    glActiveTexture(TextureUnits::TextureBufferLUT_LF.Enum());
++    allocate_lut_texture(GL_RG32F, GL_RG);
++    glActiveTexture(TextureUnits::TextureBufferLUT_RG.Enum());
++    allocate_lut_texture(GL_RG32F, GL_RG);
++    glActiveTexture(TextureUnits::TextureBufferLUT_RGBA.Enum());
++    allocate_lut_texture(GL_RGBA32F, GL_RGBA);
++#else
+     glActiveTexture(TextureUnits::TextureBufferLUT_LF.Enum());
+     glTexBuffer(GL_TEXTURE_BUFFER, GL_RG32F, texture_lf_buffer.GetHandle());
+     glActiveTexture(TextureUnits::TextureBufferLUT_RG.Enum());
+     glTexBuffer(GL_TEXTURE_BUFFER, GL_RG32F, texture_buffer.GetHandle());
+     glActiveTexture(TextureUnits::TextureBufferLUT_RGBA.Enum());
+     glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, texture_buffer.GetHandle());
++#endif
+ 
+     // Bind index buffer for hardware shader path
+     state.draw.vertex_array = hw_vao.handle;
+@@ -165,9 +202,15 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+ 
+     glEnable(GL_BLEND);
+ 
++#ifndef __EMSCRIPTEN__
++    // Sample shading is OpenGL ES 3.1; WebGL2 does not provide
++    // GL_SAMPLE_SHADING / glMinSampleShading (the loaded function
++    // pointer is invalid and calling it traps), and multisampling
++    // is not an enable in ES.
+     glEnable(GL_MULTISAMPLE);
+     glEnable(GL_SAMPLE_SHADING);
+     glMinSampleShading(1.0f);
++#endif
+ }
+ 
+ RasterizerOpenGL::~RasterizerOpenGL() = default;
+@@ -533,6 +576,30 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+             memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                                       regs.pipeline.index_array.offset);
+         std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
++        std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
++#ifdef __EMSCRIPTEN__
++        // WebGL2 has no base-vertex draw; rebase the indices to zero
++        // while copying (the vertex buffer starts at
++        // vs_input_index_min) and use a plain indexed draw.
++        if (index_u16) {
++            const u16* src = reinterpret_cast<const u16*>(index_data);
++            u16* dst = reinterpret_cast<u16*>(buffer_ptr);
++            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {
++                dst[i] = static_cast<u16>(src[i] - vertex_array_info.vs_input_index_min);
++            }
++        } else {
++            const u8* src = index_data;
++            u8* dst = buffer_ptr;
++            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {
++                dst[i] = static_cast<u8>(src[i] - vertex_array_info.vs_input_index_min);
++            }
++        }
++        index_buffer.Unmap(index_buffer_size);
++
++        glDrawElements(primitive_mode, regs.pipeline.num_vertices,
++                       index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
++                       reinterpret_cast<const void*>(buffer_offset));
++#else
+         std::memcpy(buffer_ptr, index_data, index_buffer_size);
+         index_buffer.Unmap(index_buffer_size);
+ 
+@@ -542,7 +609,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+                                       index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
+                                       reinterpret_cast<const void*>(buffer_offset),
+                                       -static_cast<GLint>(vertex_array_info.vs_input_index_min));
+-    } else {
++#endif
+         glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
+     }
+     return true;
+@@ -921,6 +988,37 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
+     return true;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// Uploads staged LUT texels into one of the 2D LUT textures that
++// replace the desktop texture buffers in WebGL2 builds (allocated in
++// the constructor). Texels are packed 4096 per row, matching the
++// shader source rewrite in gl_shader_util.cpp. The texture is bound
++// at its own tracked unit, so the OpenGL state cache stays
++// consistent, and the previously active unit is restored.
++static void UploadLUTTexture(GLenum texture_unit, GLenum format, const u8* data,
++                             std::size_t texel_offset, std::size_t texel_count) {
++    constexpr std::size_t row_width = 4096;
++    const std::size_t texel_bytes =
++        (format == GL_RGBA) ? sizeof(Common::Vec4f) : sizeof(Common::Vec2f);
++    GLint previous_unit = 0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &previous_unit);
++    glActiveTexture(texture_unit);
++    std::size_t remaining = texel_count;
++    std::size_t position = texel_offset;
++    const u8* cursor = data + texel_offset * texel_bytes;
++    while (remaining > 0) {
++        const std::size_t chunk = std::min(remaining, row_width - (position % row_width));
++        glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(position % row_width),
++                        static_cast<GLint>(position / row_width), static_cast<GLsizei>(chunk), 1,
++                        format, GL_FLOAT, cursor);
++        cursor += chunk * texel_bytes;
++        position += chunk;
++        remaining -= chunk;
++    }
++    glActiveTexture(static_cast<GLenum>(previous_unit));
++}
++#endif
++
+ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+     constexpr std::size_t max_size =
+         sizeof(Common::Vec2f) * 256 * Pica::LightingRegs::NumLightingSampler +
+@@ -931,9 +1029,28 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+     }
+ 
+     std::size_t bytes_used = 0;
++#ifdef __EMSCRIPTEN__
++    // WebGL2 has no texture buffers: stage the data in a persistent
++    // client-side ring buffer with the same layout and offset
++    // semantics as the desktop stream buffer (wrapping forces a full
++    // re-sync, like the desktop invalidate) and upload the written
++    // range into the LF LUT texture at the end of this function.
++    static std::vector<u8> lut_staging;
++    static std::size_t lut_cursor = 0;
++    if (lut_staging.empty()) {
++        lut_staging.resize(2 * 1024 * 1024);
++    }
++    if (lut_cursor + max_size > lut_staging.size()) {
++        lut_cursor = 0;
++    }
++    u8* const buffer = lut_staging.data() + lut_cursor;
++    const std::size_t offset = lut_cursor;
++    const bool invalidate = lut_cursor == 0;
++#else
+     glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
+     const auto [buffer, offset, invalidate] =
+         texture_lf_buffer.Map(max_size, sizeof(Common::Vec4f));
++#endif
+ 
+     if (invalidate) {
+         pica.lighting.lut_dirty = pica.lighting.LutAllDirty;
+@@ -968,7 +1085,13 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+         pica.fog.lut_dirty = false;
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    UploadLUTTexture(TextureUnits::TextureBufferLUT_LF.Enum(), GL_RG, lut_staging.data(),
++                     offset / sizeof(Common::Vec2f), bytes_used / sizeof(Common::Vec2f));
++    lut_cursor = offset + bytes_used;
++#else
+     texture_lf_buffer.Unmap(bytes_used);
++#endif
+ }
+ 
+ void RasterizerOpenGL::SyncAndUploadLUTs() {
+@@ -982,8 +1105,25 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
+     }
+ 
+     std::size_t bytes_used = 0;
++#ifdef __EMSCRIPTEN__
++    // Same staging scheme as SyncAndUploadLUTsLF (see there). This
++    // buffer feeds two textures: the RG view (proctex value LUTs)
++    // and the RGBA view (proctex color LUTs) of the same bytes.
++    static std::vector<u8> lut_staging;
++    static std::size_t lut_cursor = 0;
++    if (lut_staging.empty()) {
++        lut_staging.resize(2 * 1024 * 1024);
++    }
++    if (lut_cursor + max_size > lut_staging.size()) {
++        lut_cursor = 0;
++    }
++    u8* const buffer = lut_staging.data() + lut_cursor;
++    const std::size_t offset = lut_cursor;
++    const bool invalidate = lut_cursor == 0;
++#else
+     glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
+     const auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
++#endif
+ 
+     if (invalidate) {
+         pica.proctex.table_dirty = pica.proctex.TableAllDirty;
+@@ -1041,7 +1181,15 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
+ 
+     pica.proctex.table_dirty = 0;
+ 
++#ifdef __EMSCRIPTEN__
++    UploadLUTTexture(TextureUnits::TextureBufferLUT_RG.Enum(), GL_RG, lut_staging.data(),
++                     offset / sizeof(Common::Vec2f), bytes_used / sizeof(Common::Vec2f));
++    UploadLUTTexture(TextureUnits::TextureBufferLUT_RGBA.Enum(), GL_RGBA, lut_staging.data(),
++                     offset / sizeof(Common::Vec4f), bytes_used / sizeof(Common::Vec4f));
++    lut_cursor = offset + bytes_used;
++#else
+     texture_buffer.Unmap(bytes_used);
++#endif
+ }
+ 
+ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
+diff --git a/src/video_core/renderer_opengl/gl_resource_manager.cpp b/src/video_core/renderer_opengl/gl_resource_manager.cpp
+index d9b10c1..4bac706 100644
+--- a/src/video_core/renderer_opengl/gl_resource_manager.cpp
++++ b/src/video_core/renderer_opengl/gl_resource_manager.cpp
+@@ -61,7 +61,10 @@ void OGLTexture::Allocate(GLenum target, GLsizei levels, GLenum internalformat,
+     switch (target) {
+     case GL_TEXTURE_1D:
+     case GL_TEXTURE:
++// no glTexStorage1D on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glTexStorage1D(target, levels, internalformat, width);
++#endif
+         break;
+     case GL_TEXTURE_2D:
+     case GL_TEXTURE_1D_ARRAY:
+diff --git a/src/video_core/renderer_opengl/gl_shader_manager.cpp b/src/video_core/renderer_opengl/gl_shader_manager.cpp
+index 411b762..f72c98b 100644
+--- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
++++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
+@@ -335,7 +335,14 @@ public:
+ 
+         // Enable the geometry-shader only if we are actually doing per-fragment lighting
+         // and care about proper quaternions. Otherwise just use standard vertex+fragment shaders.
++#ifdef __EMSCRIPTEN__
++        // WebGL2 has no geometry shaders; always use the direct
++        // vertex->fragment interface (the path taken when lighting
++        // is disabled).
++        const bool use_geometry_shader = false;
++#else
+         const bool use_geometry_shader = !config.state.lighting_disable;
++#endif
+ 
+         res.use_clip_planes = profile.has_clip_planes;
+         res.use_geometry_shader = use_geometry_shader;
+diff --git a/src/video_core/renderer_opengl/gl_shader_util.cpp b/src/video_core/renderer_opengl/gl_shader_util.cpp
+index 8f02213..093b6c8 100644
+--- a/src/video_core/renderer_opengl/gl_shader_util.cpp
++++ b/src/video_core/renderer_opengl/gl_shader_util.cpp
+@@ -6,6 +6,9 @@
+ #include <string>
+ #include <vector>
+ #include <glad/glad.h>
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "video_core/renderer_opengl/gl_shader_util.h"
+@@ -13,7 +16,229 @@
+ 
+ namespace OpenGL {
+ 
++#ifdef __EMSCRIPTEN__
++// Rewrites a generated shader source for WebGL2 (GLSL ES 3.00):
++//  - The PICA LUTs are samplerBuffer texture buffers on desktop; here
++//    they become regular 2D textures packed 4096 texels per row (the
++//    textures are allocated and uploaded by RasterizerOpenGL), so the
++//    declarations and texelFetch calls are rewritten to the 2D form.
++//  - "binding = N" / "set = N" items are stripped from layout(...)
++//    qualifier lists; ES 3.00 does not know them. The bindings are
++//    assigned from the API side after linking (see LoadProgram).
++//  - "location = N" items are stripped where ES 3.00 forbids them:
++//    on uniform declarations and on varyings (vertex outputs and
++//    fragment inputs). Attribute locations (vertex inputs) and
++//    fragment output locations stay.
++//  - Default-precision statements for samplerBuffer / uimage2D (types
++//    ES 3.00 does not have) are retargeted to sampler2D / dropped.
++//  - gl_PerVertex block redeclarations are dropped; ES 3.00 does
++//    not allow them.
++//  - fma() (ES 3.10) is defined as a multiply-add macro.
++//  - The whole-word varying name "texcoord" is renamed to
++//    "tex_coord": desktop GLSL matches the fullscreen-triangle
++//    output to the blit fragment inputs by layout location, but
++//    ES 3.00 matches varyings by name.
++// Only the exact shapes the shader generators emit are handled.
++static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool is_fragment) {
++    std::string source{source_view};
++
++    static constexpr std::array<const char*, 3> lut_names{
++        "texture_buffer_lut_lf", "texture_buffer_lut_rg", "texture_buffer_lut_rgba"};
++    for (const char* name : lut_names) {
++        const std::string decl_from = std::string{"uniform samplerBuffer "} + name;
++        const std::string decl_to = std::string{"uniform sampler2D "} + name;
++        for (std::size_t pos = 0; (pos = source.find(decl_from, pos)) != std::string::npos;) {
++            source.replace(pos, decl_from.size(), decl_to);
++            pos += decl_to.size();
++        }
++        const std::string fetch_prefix = std::string{"texelFetch("} + name + ", ";
++        std::size_t search = 0;
++        while ((search = source.find(fetch_prefix, search)) != std::string::npos) {
++            const std::size_t expr_begin = search + fetch_prefix.size();
++            std::size_t depth = 1;
++            std::size_t cursor = expr_begin;
++            while (cursor < source.size() && depth > 0) {
++                if (source[cursor] == '(') {
++                    ++depth;
++                } else if (source[cursor] == ')') {
++                    --depth;
++                }
++                ++cursor;
++            }
++            if (depth != 0) {
++                break;
++            }
++            const std::string expr = source.substr(expr_begin, cursor - 1 - expr_begin);
++            const std::string replacement = fetch_prefix + "ivec2((" + expr + ") % 4096, (" + expr +
++                                            ") / 4096), 0)";
++            source.replace(search, cursor - search, replacement);
++            search += replacement.size();
++        }
++    }
++
++    // The generated fragment shader declares default precisions for
++    // samplerBuffer and uimage2D, types ES 3.00 does not have; the
++    // LUT samplers are sampler2D here, so retarget that line and drop
++    // the image one.
++    const auto replace_all = [&source](const char* from, const char* to) {
++        const std::string from_str{from};
++        const std::string to_str{to};
++        for (std::size_t pos = 0; (pos = source.find(from_str, pos)) != std::string::npos;) {
++            source.replace(pos, from_str.size(), to_str);
++            pos += to_str.size();
++        }
++    };
++    replace_all("precision highp samplerBuffer;", "precision highp sampler2D;");
++    replace_all("precision mediump samplerBuffer;", "precision mediump sampler2D;");
++    replace_all("precision highp uimage2D;", "");
++    replace_all("precision mediump uimage2D;", "");
++
++    // GLSL ES 3.00 does not allow redeclaring the gl_PerVertex block
++    // (the fullscreen-triangle helper shader does); drop the block.
++    for (std::size_t pos = 0; (pos = source.find("gl_PerVertex", pos)) != std::string::npos;) {
++        std::size_t begin = pos;
++        if (begin >= 4 && source.compare(begin - 4, 4, "out ") == 0) {
++            begin -= 4;
++        } else if (begin >= 3 && source.compare(begin - 3, 3, "in ") == 0) {
++            begin -= 3;
++        }
++        const std::size_t end = source.find("};", pos);
++        if (end == std::string::npos) {
++            break;
++        }
++        source.erase(begin, end + 2 - begin);
++        pos = begin;
++    }
++
++    // Rename the whole-word varying "texcoord" to "tex_coord"
++    // (see the header comment); texcoord0/1/2 are untouched.
++    for (std::size_t pos = 0; (pos = source.find("texcoord", pos)) != std::string::npos;) {
++        const bool prev_ok =
++            pos == 0 || !(std::isalnum(static_cast<unsigned char>(source[pos - 1])) ||
++                          source[pos - 1] == '_');
++        const std::size_t after = pos + 8;
++        const bool next_ok =
++            after >= source.size() ||
++            !(std::isalnum(static_cast<unsigned char>(source[after])) || source[after] == '_');
++        if (prev_ok && next_ok) {
++            source.replace(pos, 8, "tex_coord");
++            pos += 9;
++        } else {
++            pos = after;
++        }
++    }
++
++    // fma() is GLSL ES 3.10; expand it to a multiply-add.
++    if (source.find("fma(") != std::string::npos) {
++        source = "#define fma(a, b, c) ((a) * (b) + (c))\n" + source;
++    }
++
++    const auto is_ident_char = [](char c) {
++        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++               c == '_';
++    };
++    std::string out;
++    out.reserve(source.size());
++    std::size_t i = 0;
++    while (i < source.size()) {
++        if (source.compare(i, 6, "layout") == 0 && (i == 0 || !is_ident_char(source[i - 1]))) {
++            std::size_t open = i + 6;
++            while (open < source.size() && (source[open] == ' ' || source[open] == '\t')) {
++                ++open;
++            }
++            if (open < source.size() && source[open] == '(') {
++                std::size_t close = open + 1;
++                while (close < source.size() && source[close] != ')') {
++                    ++close;
++                }
++                if (close < source.size()) {
++                    // ES 3.00 also lacks layout(location = N) for
++                    // uniforms (an ES 3.10 feature) that the helper
++                    // shaders use to pin uniform locations; drop
++                    // location items when the qualifier list belongs
++                    // to a uniform declaration (locations then follow
++                    // declaration order).
++                    std::size_t decl = close + 1;
++                    while (decl < source.size() &&
++                           (source[decl] == ' ' || source[decl] == '\t')) {
++                        ++decl;
++                    }
++                    // Skip interpolation qualifiers to find the
++                    // declaration keyword.
++                    const auto match_keyword = [&](std::size_t pos, const char* keyword) {
++                        const std::size_t len = std::char_traits<char>::length(keyword);
++                        return source.compare(pos, len, keyword) == 0 &&
++                               (pos + len >= source.size() ||
++                                !is_ident_char(source[pos + len]));
++                    };
++                    for (const char* qualifier : {"flat", "smooth", "centroid", "invariant"}) {
++                        if (match_keyword(decl, qualifier)) {
++                            decl += std::char_traits<char>::length(qualifier);
++                            while (decl < source.size() &&
++                                   (source[decl] == ' ' || source[decl] == '\t')) {
++                                ++decl;
++                            }
++                            break;
++                        }
++                    }
++                    const bool is_uniform = match_keyword(decl, "uniform");
++                    // ES 3.00 also lacks layout(location = N) on
++                    // varyings (vertex outputs / fragment inputs);
++                    // the helper shaders pin those locations, so drop
++                    // them and let the linker match by name.
++                    const bool is_varying =
++                        (is_fragment && match_keyword(decl, "in")) ||
++                        (!is_fragment && match_keyword(decl, "out"));
++                    std::vector<std::string> kept;
++                    std::size_t item_begin = open + 1;
++                    for (std::size_t k = open + 1; k <= close; ++k) {
++                        if (k == close || source[k] == ',') {
++                            std::string item = source.substr(item_begin, k - item_begin);
++                            const std::size_t b = item.find_first_not_of(" \t");
++                            const std::size_t e = item.find_last_not_of(" \t");
++                            item = (b == std::string::npos) ? std::string{}
++                                                            : item.substr(b, e - b + 1);
++                            if (!item.empty() && item.rfind("binding", 0) != 0 &&
++                                item.rfind("set", 0) != 0 &&
++                                !((is_uniform || is_varying) && item.rfind("location", 0) == 0)) {
++                                kept.push_back(item);
++                            }
++                            item_begin = k + 1;
++                        }
++                    }
++                    if (!kept.empty()) {
++                        out += "layout (";
++                        for (std::size_t k = 0; k < kept.size(); ++k) {
++                            if (k != 0) {
++                                out += ", ";
++                            }
++                            out += kept[k];
++                        }
++                        out += ")";
++                    }
++                    i = close + 1;
++                    if (kept.empty() && i < source.size() && source[i] == ' ') {
++                        ++i;
++                    }
++                    continue;
++                }
++            }
++        }
++        out += source[i];
++        ++i;
++    }
++    return out;
++}
++#endif
++
+ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug_name) {
++#ifdef __EMSCRIPTEN__
++    // WebGL2 speaks GLSL ES 3.00 only; rewrite the generated source
++    // (layout bindings, LUT texture buffers) before compiling.
++    const std::string webgl_source =
++        AdaptShaderSourceForWebGL(source, type == GL_FRAGMENT_SHADER);
++    source = webgl_source;
++#endif
+     std::string preamble;
+     if (GLES) {
+         preamble = R"(#version 320 es
+@@ -26,6 +251,20 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
+ #extension GL_EXT_clip_cull_distance : enable
+ #endif // defined(GL_EXT_clip_cull_distance)
+ )";
++#ifdef __EMSCRIPTEN__
++        // WebGL2 accepts GLSL ES 3.00 only. The ES 3.1 extension
++        // enables in the preamble above are inert under WebGL2 (the
++        // extensions do not exist there), so a bare 3.00 header is
++        // equivalent.
++        preamble = "#version 300 es\n";
++        if (type == GL_FRAGMENT_SHADER) {
++            // GLSL ES fragment shaders have no default float/int
++            // precision; several helper shaders rely on the
++            // desktop default. Shaders that declare their own
++            // precision simply override this.
++            preamble += "precision highp float;\nprecision highp int;\n";
++        }
++#endif
+     } else {
+         preamble = "#version 430 core\n";
+     }
+@@ -63,6 +302,26 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
+     GLint result = GL_FALSE;
+     GLint info_log_length;
+     glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);
++#ifdef __EMSCRIPTEN__
++    if (result == GL_FALSE) {
++        std::string beacon_name = "SHADERFAIL-" + std::to_string(static_cast<int>(type)) + "-";
++        for (char c : debug_name) {
++            beacon_name += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                                   (c >= '0' && c <= '9') || c == '_' || c == '-'
++                               ? c
++                               : '_';
++        }
++        EM_ASM(
++            {
++                try {
++                    fetch('/heapchk/' + UTF8ToString($0) + '/0', {keepalive : true})
++                        .catch(function() {});
++                } catch (e) {
++                }
++            },
++            beacon_name.c_str());
++    }
++#endif
+     glGetShaderiv(shader_id, GL_INFO_LOG_LENGTH, &info_log_length);
+ 
+     if (info_log_length > 1) {
+@@ -107,6 +366,26 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
+     GLint result = GL_FALSE;
+     GLint info_log_length;
+     glGetProgramiv(program_id, GL_LINK_STATUS, &result);
++#ifdef __EMSCRIPTEN__
++    if (result == GL_FALSE) {
++        std::string beacon_name = "LINKFAIL-";
++        for (char c : debug_name) {
++            beacon_name += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                                   (c >= '0' && c <= '9') || c == '_' || c == '-'
++                               ? c
++                               : '_';
++        }
++        EM_ASM(
++            {
++                try {
++                    fetch('/heapchk/' + UTF8ToString($0) + '/0', {keepalive : true})
++                        .catch(function() {});
++                } catch (e) {
++                }
++            },
++            beacon_name.c_str());
++    }
++#endif
+     glGetProgramiv(program_id, GL_INFO_LOG_LENGTH, &info_log_length);
+ 
+     if (info_log_length > 1) {
+@@ -128,6 +407,53 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
+         }
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    if (result == GL_TRUE && !separable_program) {
++        // GLSL ES 3.00 has no layout(binding = N) (stripped from the
++        // shader sources in LoadShader); assign the bindings the
++        // generators declared, from the API side, using the same
++        // numbers: samplers tex0..2 -> units 0..2, the LUT textures
++        // -> 3..5, tex_normal -> 6, tex_color -> 7; uniform blocks
++        // vs_pica_data/vs_data/fs_data -> 0/1/2 (matching the
++        // rasterizer's glBindBufferRange points).
++        struct NamedBinding {
++            const char* name;
++            GLint index;
++        };
++        static constexpr std::array<NamedBinding, 8> sampler_units{{
++            {"tex0", 0},
++            {"tex1", 1},
++            {"tex2", 2},
++            {"texture_buffer_lut_lf", 3},
++            {"texture_buffer_lut_rg", 4},
++            {"texture_buffer_lut_rgba", 5},
++            {"tex_normal", 6},
++            {"tex_color", 7},
++        }};
++        static constexpr std::array<NamedBinding, 3> uniform_blocks{{
++            {"vs_pica_data", 0},
++            {"vs_data", 1},
++            {"fs_data", 2},
++        }};
++        GLint previous_program = 0;
++        glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
++        glUseProgram(program_id);
++        for (const auto& binding : sampler_units) {
++            const GLint location = glGetUniformLocation(program_id, binding.name);
++            if (location >= 0) {
++                glUniform1i(location, binding.index);
++            }
++        }
++        for (const auto& binding : uniform_blocks) {
++            const GLuint index = glGetUniformBlockIndex(program_id, binding.name);
++            if (index != GL_INVALID_INDEX) {
++                glUniformBlockBinding(program_id, index, static_cast<GLuint>(binding.index));
++            }
++        }
++        glUseProgram(static_cast<GLuint>(previous_program));
++    }
++#endif
++
+     return program_id;
+ }
+ 
+diff --git a/src/video_core/renderer_opengl/gl_state.cpp b/src/video_core/renderer_opengl/gl_state.cpp
+index 4f41499..c59e372 100644
+--- a/src/video_core/renderer_opengl/gl_state.cpp
++++ b/src/video_core/renderer_opengl/gl_state.cpp
+@@ -223,20 +223,32 @@ void OpenGLState::Apply() const {
+     // Texture buffer LUTs
+     if (texture_buffer_lut_lf.texture_buffer != cur_state.texture_buffer_lut_lf.texture_buffer) {
+         glActiveTexture(TextureUnits::TextureBufferLUT_LF.Enum());
++#ifdef __EMSCRIPTEN__
++        glBindTexture(GL_TEXTURE_2D, texture_buffer_lut_lf.texture_buffer);
++#else
+         glBindTexture(GL_TEXTURE_BUFFER, texture_buffer_lut_lf.texture_buffer);
++#endif
+     }
+ 
+     // Texture buffer LUTs
+     if (texture_buffer_lut_rg.texture_buffer != cur_state.texture_buffer_lut_rg.texture_buffer) {
+         glActiveTexture(TextureUnits::TextureBufferLUT_RG.Enum());
++#ifdef __EMSCRIPTEN__
++        glBindTexture(GL_TEXTURE_2D, texture_buffer_lut_rg.texture_buffer);
++#else
+         glBindTexture(GL_TEXTURE_BUFFER, texture_buffer_lut_rg.texture_buffer);
++#endif
+     }
+ 
+     // Texture buffer LUTs
+     if (texture_buffer_lut_rgba.texture_buffer !=
+         cur_state.texture_buffer_lut_rgba.texture_buffer) {
+         glActiveTexture(TextureUnits::TextureBufferLUT_RGBA.Enum());
++#ifdef __EMSCRIPTEN__
++        glBindTexture(GL_TEXTURE_2D, texture_buffer_lut_rgba.texture_buffer);
++#else
+         glBindTexture(GL_TEXTURE_BUFFER, texture_buffer_lut_rgba.texture_buffer);
++#endif
+     }
+ 
+     // Color buffer
+@@ -245,6 +257,8 @@ void OpenGLState::Apply() const {
+         glBindTexture(GL_TEXTURE_2D, color_buffer.texture_2d);
+     }
+ 
++// WebGL2 has no image units; shadow sampling is unavailable
++#ifndef __EMSCRIPTEN__
+     // Shadow Images
+     if (image_shadow_buffer != cur_state.image_shadow_buffer) {
+         glBindImageTexture(ImageUnits::ShadowBuffer, image_shadow_buffer, 0, GL_FALSE, 0,
+@@ -280,6 +294,7 @@ void OpenGLState::Apply() const {
+         glBindImageTexture(ImageUnits::ShadowTextureNZ, image_shadow_texture_nz, 0, GL_FALSE, 0,
+                            GL_READ_ONLY, GL_R32UI);
+     }
++#endif
+ 
+     // Framebuffer
+     if (draw.read_framebuffer != cur_state.draw.read_framebuffer) {
+diff --git a/src/video_core/renderer_opengl/gl_stream_buffer.cpp b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
+index aac24a4..47411da 100644
+--- a/src/video_core/renderer_opengl/gl_stream_buffer.cpp
++++ b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
+@@ -24,7 +24,12 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
+         allocate_size *= 2;
+     }
+ 
++    // Buffer storage does not exist in WebGL2.
++#ifdef __EMSCRIPTEN__
++    if (false) {
++#else
+     if (GLAD_GL_ARB_buffer_storage) {
++#endif
+         persistent = true;
+         coherent = prefer_coherent;
+         GLbitfield flags =
+@@ -35,6 +40,11 @@ OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
+     } else {
+         glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);
+     }
++#ifdef __EMSCRIPTEN__
++    if (buffer_size > 0) {
++        staging.reset(new u8[buffer_size]);
++    }
++#endif
+ }
+ 
+ OGLStreamBuffer::~OGLStreamBuffer() {
+@@ -72,6 +82,14 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
+         }
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    // WebGL2 has no buffer mapping (and Emscripten's emulation
++    // rejects MAP_UNSYNCHRONIZED, returning null); write into CPU
++    // staging and upload on Unmap.
++    mapped_ptr = staging.get();
++    mapped_offset = 0;
++    return std::make_tuple(mapped_ptr + buffer_pos, buffer_pos, invalidate);
++#else
+     if (invalidate || !persistent) {
+         MICROPROFILE_SCOPE(OpenGL_StreamBuffer);
+         GLbitfield flags = GL_MAP_WRITE_BIT | (persistent ? GL_MAP_PERSISTENT_BIT : 0) |
+@@ -83,11 +101,41 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
+     }
+ 
+     return std::make_tuple(mapped_ptr + buffer_pos - mapped_offset, buffer_pos, invalidate);
++#endif
+ }
+ 
+ void OGLStreamBuffer::Unmap(GLsizeiptr size) {
+     ASSERT(size <= mapped_size);
+ 
++#ifdef __EMSCRIPTEN__
++    if (size > 0) {
++        // Upload the staged chunk, restoring the previous binding
++        // so the OpenGLState tracker stays in sync.
++        GLenum binding_query = 0;
++        switch (gl_target) {
++        case GL_ARRAY_BUFFER:
++            binding_query = GL_ARRAY_BUFFER_BINDING;
++            break;
++        case GL_ELEMENT_ARRAY_BUFFER:
++            binding_query = GL_ELEMENT_ARRAY_BUFFER_BINDING;
++            break;
++        case GL_UNIFORM_BUFFER:
++            binding_query = GL_UNIFORM_BUFFER_BINDING;
++            break;
++        default:
++            break;
++        }
++        GLint prev_binding = 0;
++        if (binding_query != 0) {
++            glGetIntegerv(binding_query, &prev_binding);
++        }
++        glBindBuffer(gl_target, gl_buffer.handle);
++        glBufferSubData(gl_target, buffer_pos, size, staging.get() + buffer_pos);
++        if (binding_query != 0) {
++            glBindBuffer(gl_target, static_cast<GLuint>(prev_binding));
++        }
++    }
++#else
+     if (!coherent && size > 0) {
+         glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);
+     }
+@@ -95,6 +143,7 @@ void OGLStreamBuffer::Unmap(GLsizeiptr size) {
+     if (!persistent) {
+         glUnmapBuffer(gl_target);
+     }
++#endif
+ 
+     buffer_pos += size;
+ }
+diff --git a/src/video_core/renderer_opengl/gl_stream_buffer.h b/src/video_core/renderer_opengl/gl_stream_buffer.h
+index 8b3e29f..2b6413d 100644
+--- a/src/video_core/renderer_opengl/gl_stream_buffer.h
++++ b/src/video_core/renderer_opengl/gl_stream_buffer.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <tuple>
+ #include "video_core/renderer_opengl/gl_resource_manager.h"
+ 
+@@ -44,6 +45,12 @@ private:
+     GLintptr mapped_offset = 0;
+     GLsizeiptr mapped_size = 0;
+     u8* mapped_ptr = nullptr;
++#ifdef __EMSCRIPTEN__
++    // CPU staging for Map/Unmap; WebGL2 has no buffer mapping.
++    // Uninitialized allocation: pages are touched only where
++    // chunks are written, unlike a value-initialized vector.
++    std::unique_ptr<u8[]> staging;
++#endif
+ };
+ 
+ } // namespace OpenGL
+diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.cpp b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
+index 5ccfe01..d203527 100644
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
+@@ -100,8 +100,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
+     if (samples > 1) {
+         ASSERT(target == GL_TEXTURE_2D);
+         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture.handle);
++// no glTexStorage2DMultisample in MakeHandle on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, tuple.internal_format, width,
+                                   height, true);
++#endif
+     } else {
+         glBindTexture(target, texture.handle);
+         glTexStorage2D(target, levels, tuple.internal_format, width, height);
+@@ -112,7 +115,11 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
+     glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+     if (!debug_name.empty()) {
++#ifndef __EMSCRIPTEN__
++        // glObjectLabel (KHR_debug) does not exist in WebGL2; the
++        // loaded function pointer is invalid and calling it traps.
+         glObjectLabel(GL_TEXTURE, texture.handle, debug_name.size(), debug_name.data());
++#endif
+     }
+ 
+     return texture;
+@@ -233,17 +240,23 @@ bool TextureRuntime::ClearTextureWithoutFbo(Surface& surface,
+     default:
+         UNREACHABLE_MSG("Unknown surface type {}", surface.type);
+     }
++// no glClearTexSubImage on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+     glClearTexSubImage(surface.Handle(), clear.texture_level, clear.texture_rect.left,
+                        clear.texture_rect.bottom, clear.texture_layer,
+                        clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,
+                        type, &clear.value);
++#endif
+ 
+     if (surface.sample_count > 1) {
+         // Clear MSAA too
++// no glClearTexSubImage for MSAA on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glClearTexSubImage(surface.Handle(3), clear.texture_level, clear.texture_rect.left,
+                            clear.texture_rect.bottom, clear.texture_layer,
+                            clear.texture_rect.GetWidth(), clear.texture_rect.GetHeight(), 1, format,
+                            type, &clear.value);
++#endif
+     }
+     return true;
+ }
+@@ -315,10 +328,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+         dest.texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+ 
+     for (const auto& copy : copies) {
++// no glCopyImageSubData in CopyTextures on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glCopyImageSubData(source.Handle(), src_textarget, copy.src_level, copy.src_offset.x,
+                            copy.src_offset.y, copy.src_layer, dest.Handle(), dest_textarget,
+                            copy.dst_level, copy.dst_offset.x, copy.dst_offset.y, copy.dst_layer,
+                            copy.extent.width, copy.extent.height, 1);
++#endif
+     }
+     return true;
+ }
+@@ -450,8 +466,11 @@ GLuint Surface::CopyHandle() noexcept {
+     for (u32 level = 0; level < levels; level++) {
+         const u32 width = GetScaledWidth() >> level;
+         const u32 height = GetScaledHeight() >> level;
++// no glCopyImageSubData in CopyHandle on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glCopyImageSubData(Handle(1), GL_TEXTURE_2D, level, 0, 0, 0, copy_texture.handle,
+                            GL_TEXTURE_2D, level, 0, 0, 0, width, height, 1);
++#endif
+     }
+ 
+     return copy_texture.handle;
+@@ -591,10 +610,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+     const bool has_sub_image = driver->HasArbGetTextureSubImage();
+     if (has_sub_image) {
+         const GLsizei buf_size = static_cast<GLsizei>(staging.mapped.size());
++// no glGetTextureSubImage on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glGetTextureSubImage(Handle(0), download.texture_level, download.texture_rect.left,
+                              download.texture_rect.bottom, 0, download.texture_rect.GetWidth(),
+                              download.texture_rect.GetHeight(), 1, tuple.format, tuple.type,
+                              buf_size, staging.mapped.data());
++#endif
+         return true;
+     } else if (is_full_download) {
+         // This should only trigger for full texture downloads in oldish intel drivers
+@@ -604,8 +626,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+         state.texture_units[0].target = GL_TEXTURE_2D;
+         state.Apply();
+ 
++// no glGetTexImage on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glGetTexImage(GL_TEXTURE_2D, download.texture_level, tuple.format, tuple.type,
+                       staging.mapped.data());
++#endif
+ 
+         return true;
+     }
+@@ -728,10 +753,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
+     state.Apply();
+ 
+     if (shadow_rendering) {
++// no glFramebufferParameteri on Emscripten (WebGL2)
++#ifndef __EMSCRIPTEN__
+         glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH,
+                                 color->width * res_scale);
+         glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT,
+                                 color->height * res_scale);
++#endif
+         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0,
+                                0);
