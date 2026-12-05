@@ -189,6 +189,22 @@ Patches:
     failing: fma() is GLSL ES 3.10, and the generated fragment
     shader's TEV combiner uses it too; the rewrite now defines
     fma as a multiply-add macro when a shader uses it.
+23. GL port, stage 1, round 7. Round 6 compiled every blit
+    shader but all of them failed to link, and construction then
+    died with a bare-number error (an uncaught C++ exception
+    surfacing as its pointer). The link failures are a varying
+    name mismatch desktop GLSL hides by matching layout
+    locations: the fullscreen-triangle vertex shader outputs
+    "texcoord" while every blit fragment shader inputs
+    "tex_coord", and ES 3.00 matches varyings by name; the
+    rewrite now renames the whole-word identifier. The exception
+    is suspected to be TextureBufferSize querying
+    GL_MAX_TEXTURE_BUFFER_SIZE (invalid in WebGL2, leaving the
+    value uninitialized); a negative size then made the new
+    staging resize throw. TextureBufferSize returns the fixed
+    size on Emscripten, the staging resize is guarded, and a
+    std::set_terminate handler beacons the exception's what()
+    so any future bare-number error names itself.
 
 All patches are idempotent: running this script twice is a no-op.
 """
@@ -671,6 +687,10 @@ GLSL_ADAPT_INSERT = r"""#ifdef __EMSCRIPTEN__
 //  - gl_PerVertex block redeclarations are dropped; ES 3.00 does
 //    not allow them.
 //  - fma() (ES 3.10) is defined as a multiply-add macro.
+//  - The whole-word varying name "texcoord" is renamed to
+//    "tex_coord": desktop GLSL matches the fullscreen-triangle
+//    output to the blit fragment inputs by layout location, but
+//    ES 3.00 matches varyings by name.
 // Only the exact shapes the shader generators emit are handled.
 static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool is_fragment) {
     std::string source{source_view};
@@ -741,6 +761,24 @@ static std::string AdaptShaderSourceForWebGL(std::string_view source_view, bool 
         }
         source.erase(begin, end + 2 - begin);
         pos = begin;
+    }
+
+    // Rename the whole-word varying "texcoord" to "tex_coord"
+    // (see the header comment); texcoord0/1/2 are untouched.
+    for (std::size_t pos = 0; (pos = source.find("texcoord", pos)) != std::string::npos;) {
+        const bool prev_ok =
+            pos == 0 || !(std::isalnum(static_cast<unsigned char>(source[pos - 1])) ||
+                          source[pos - 1] == '_');
+        const std::size_t after = pos + 8;
+        const bool next_ok =
+            after >= source.size() ||
+            !(std::isalnum(static_cast<unsigned char>(source[after])) || source[after] == '_');
+        if (prev_ok && next_ok) {
+            source.replace(pos, 8, "tex_coord");
+            pos += 9;
+        } else {
+            pos = after;
+        }
     }
 
     // fma() is GLSL ES 3.10; expand it to a multiply-add.
@@ -1376,7 +1414,7 @@ STREAM_CTOR_STORAGE_INSERT = '    // Buffer storage does not exist in WebGL2.\n#
 STREAM_CTOR_STORAGE_MARKER = 'Buffer storage does not exist in WebGL2'
 
 STREAM_CTOR_STAGING_ANCHOR = '    } else {\n        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);\n    }'
-STREAM_CTOR_STAGING_INSERT = '    } else {\n        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);\n    }\n#ifdef __EMSCRIPTEN__\n    staging.resize(buffer_size);\n#endif'
+STREAM_CTOR_STAGING_INSERT = '    } else {\n        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);\n    }\n#ifdef __EMSCRIPTEN__\n    if (buffer_size > 0) {\n        staging.resize(buffer_size);\n    }\n#endif'
 STREAM_CTOR_STAGING_MARKER = 'staging.resize(buffer_size)'
 
 STREAM_MAP_ANCHOR = '    if (invalidate || !persistent) {\n        MICROPROFILE_SCOPE(OpenGL_StreamBuffer);\n        GLbitfield flags = GL_MAP_WRITE_BIT | (persistent ? GL_MAP_PERSISTENT_BIT : 0) |\n                           (coherent ? GL_MAP_COHERENT_BIT : GL_MAP_FLUSH_EXPLICIT_BIT) |\n                           (invalidate ? GL_MAP_INVALIDATE_BUFFER_BIT : GL_MAP_UNSYNCHRONIZED_BIT);\n        mapped_ptr = static_cast<u8*>(\n            glMapBufferRange(gl_target, buffer_pos, buffer_size - buffer_pos, flags));\n        mapped_offset = buffer_pos;\n    }\n\n    return std::make_tuple(mapped_ptr + buffer_pos - mapped_offset, buffer_pos, invalidate);'
@@ -1386,6 +1424,25 @@ STREAM_MAP_MARKER = 'WebGL2 has no buffer mapping (and Emscripten'
 STREAM_UNMAP_ANCHOR = 'void OGLStreamBuffer::Unmap(GLsizeiptr size) {\n    ASSERT(size <= mapped_size);\n\n    if (!coherent && size > 0) {\n        glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);\n    }\n\n    if (!persistent) {\n        glUnmapBuffer(gl_target);\n    }\n\n    buffer_pos += size;\n}'
 STREAM_UNMAP_INSERT = 'void OGLStreamBuffer::Unmap(GLsizeiptr size) {\n    ASSERT(size <= mapped_size);\n\n#ifdef __EMSCRIPTEN__\n    if (size > 0) {\n        // Upload the staged chunk, restoring the previous binding\n        // so the OpenGLState tracker stays in sync.\n        GLenum binding_query = 0;\n        switch (gl_target) {\n        case GL_ARRAY_BUFFER:\n            binding_query = GL_ARRAY_BUFFER_BINDING;\n            break;\n        case GL_ELEMENT_ARRAY_BUFFER:\n            binding_query = GL_ELEMENT_ARRAY_BUFFER_BINDING;\n            break;\n        case GL_UNIFORM_BUFFER:\n            binding_query = GL_UNIFORM_BUFFER_BINDING;\n            break;\n        default:\n            break;\n        }\n        GLint prev_binding = 0;\n        if (binding_query != 0) {\n            glGetIntegerv(binding_query, &prev_binding);\n        }\n        glBindBuffer(gl_target, gl_buffer.handle);\n        glBufferSubData(gl_target, buffer_pos, size, staging.data() + buffer_pos);\n        if (binding_query != 0) {\n            glBindBuffer(gl_target, static_cast<GLuint>(prev_binding));\n        }\n    }\n#else\n    if (!coherent && size > 0) {\n        glFlushMappedBufferRange(gl_target, buffer_pos - mapped_offset, size);\n    }\n\n    if (!persistent) {\n        glUnmapBuffer(gl_target);\n    }\n#endif\n\n    buffer_pos += size;\n}'
 STREAM_UNMAP_MARKER = 'Upload the staged chunk'
+
+# 23. TextureBufferSize fix + exception beacon (see docstring).
+
+TEXBUFSIZE_ANCHOR = '[[nodiscard]] GLsizeiptr TextureBufferSize(const Driver& driver, bool is_lf) {\n    // Use the smallest texel size from the texel views\n    // which corresponds to GL_RG32F\n    GLint max_texel_buffer_size;'
+TEXBUFSIZE_INSERT = "[[nodiscard]] GLsizeiptr TextureBufferSize(const Driver& driver, bool is_lf) {\n#ifdef __EMSCRIPTEN__\n    // GL_MAX_TEXTURE_BUFFER_SIZE does not exist in WebGL2; the\n    // query would leave the value uninitialized. The LUT upload\n    // path does not use these buffers' storage anyway.\n    (void)driver;\n    (void)is_lf;\n    return TEXTURE_BUFFER_SIZE;\n#else\n    // Use the smallest texel size from the texel views\n    // which corresponds to GL_RG32F\n    GLint max_texel_buffer_size;"
+TEXBUFSIZE_MARKER = 'GL_MAX_TEXTURE_BUFFER_SIZE does not exist in WebGL2'
+
+TEXBUFSIZE_END_ANCHOR = '    return candidate;\n}'
+TEXBUFSIZE_END_INSERT = '    return candidate;\n#endif\n}'
+TEXBUFSIZE_END_MARKER = 'return candidate;\n#endif'
+
+EXC_HELPER_ANCHOR = 'void retro_init() {'
+EXC_HELPER_INSERT = '#ifdef __EMSCRIPTEN__\n#include <exception>\n// Diagnostic: an uncaught C++ exception reaches JS as a bare\n// pointer number; beacon its what() before dying.\nstatic void BeaconTerminate() {\n    std::string label = "EXC-unknown";\n    try {\n        if (std::current_exception()) {\n            std::rethrow_exception(std::current_exception());\n        }\n    } catch (const std::exception& e) {\n        label = "EXC-";\n        for (const char* p = e.what(); *p && label.size() < 72; ++p) {\n            const char c = *p;\n            label += (std::isalnum(static_cast<unsigned char>(c)) || c == \'-\' || c == \'_\')\n                         ? c\n                         : \'-\';\n        }\n    } catch (...) {\n    }\n    EM_ASM(\n        {\n            var label = UTF8ToString($0);\n            fetch(\'/heapchk/\' + label + \'/0\', {keepalive : true}).catch(function() {});\n        },\n        label.c_str());\n    std::abort();\n}\n#endif\n\nvoid retro_init() {'
+EXC_HELPER_MARKER = 'BeaconTerminate'
+
+EXC_INSTALL_ANCHOR = 'void retro_init() {\n    emu_instance = new CitraLibRetro();'
+EXC_INSTALL_INSERT = 'void retro_init() {\n#ifdef __EMSCRIPTEN__\n    std::set_terminate(BeaconTerminate);\n#endif\n    emu_instance = new CitraLibRetro();'
+EXC_INSTALL_MARKER = 'std::set_terminate(BeaconTerminate)'
+
 
 
 
@@ -1592,6 +1649,18 @@ def main() -> int:
          STREAM_MAP_MARKER, "stream buffer Map staging"),
         (gl_stream_buffer_cpp, STREAM_UNMAP_ANCHOR, STREAM_UNMAP_INSERT,
          STREAM_UNMAP_MARKER, "stream buffer Unmap upload"),
+    ]:
+        ok = patch_file(path, anchor, insert, marker, label) and ok
+    citra_libretro_cpp = root / "src" / "citra_libretro" / "citra_libretro.cpp"
+    for path, anchor, insert, marker, label in [
+        (gl_rasterizer_cpp, TEXBUFSIZE_ANCHOR, TEXBUFSIZE_INSERT,
+         TEXBUFSIZE_MARKER, "TextureBufferSize fixed size on Emscripten"),
+        (gl_rasterizer_cpp, TEXBUFSIZE_END_ANCHOR, TEXBUFSIZE_END_INSERT,
+         TEXBUFSIZE_END_MARKER, "TextureBufferSize end guard"),
+        (citra_libretro_cpp, EXC_HELPER_ANCHOR, EXC_HELPER_INSERT,
+         EXC_HELPER_MARKER, "exception terminate beacon helper"),
+        (citra_libretro_cpp, EXC_INSTALL_ANCHOR, EXC_INSTALL_INSERT,
+         EXC_INSTALL_MARKER, "exception terminate beacon install"),
     ]:
         ok = patch_file(path, anchor, insert, marker, label) and ok
     return 0 if ok else 1
