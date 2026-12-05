@@ -223,3 +223,12 @@ Patches:
     LUTs are 2D textures.
 
 All patches are idempotent: running this script twice is a no-op.
+25. GL port, stage 9. Stage 8 survived jetsam and ran Youkai
+    Watch at ~30 FPS (26-33) for 62 s, but with triangular
+    garbage over the picture: the stage-5 indexed-draw patch
+    had eaten the `else` of the draw branch, so every indexed
+    draw also issued a non-indexed glDrawArrays over the same
+    vertex buffer (plus a duplicated index_buffer.Map line).
+    Both fixed. Blit-helper uniforms (tex_scale/tex_offset/
+    scale) are now set by name instead of literal locations,
+    which the shader rewrite no longer guarantees.
