@@ -1,0 +1,526 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5d20265..ea5e402 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -452,6 +452,13 @@ endif()
+ # Use system tsl::robin_map if available (otherwise we fallback to version bundled with dynarmic)
+ find_package(tsl-robin-map QUIET)
+ 
++# Fallback for generic (non-x86_64/arm64) builds: dynarmic is not added on
++# these targets, so its bundled robin-map never defines tsl::robin_map even
++# though video_core and citra_libretro link against it.
++if (NOT TARGET tsl::robin_map)
++    add_subdirectory(externals/dynarmic/externals/robin-map)
++endif()
++
+ # Platform-specific library requirements
+ # ======================================
+ 
+diff --git a/src/citra_libretro/CMakeLists.txt b/src/citra_libretro/CMakeLists.txt
+index e28f994..215b3f2 100644
+--- a/src/citra_libretro/CMakeLists.txt
++++ b/src/citra_libretro/CMakeLists.txt
+@@ -65,6 +65,15 @@ endif()
+ set_target_properties(citra_libretro PROPERTIES PREFIX "")
+ target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO)
+ 
++# WebGL2 is OpenGL ES 3: request an OPENGLES3 HW context like Android does,
++# instead of a desktop OpenGL 4.3 core-profile context the frontend cannot
++# provide (context_reset would fail loading GL functions and never load
++# the game).
++if(EMSCRIPTEN)
++  target_compile_definitions(citra_libretro_common PRIVATE USING_GLES)
++  target_compile_definitions(citra_libretro PRIVATE USING_GLES)
++endif()
++
+ if(ANDROID)
+   target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)
+   target_compile_definitions(citra_core PRIVATE HAVE_LIBRETRO_VFS)
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..b3d6e52 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -62,13 +62,86 @@ public:
+     Common::Log::Filter log_filter;
+     std::unique_ptr<EmuWindow_LibRetro> emu_window;
+     bool game_loaded = false;
++    bool load_deferred = false;
+     bool first_run_loop = true;
+     struct retro_hw_render_callback hw_render{};
+ };
+ 
+ CitraLibRetro* emu_instance;
+ 
++#ifdef __EMSCRIPTEN__
++#include <stddef.h>
++// musl's writable default pthread stack size (see patch note above).
++extern "C" size_t __default_stacksize;
++namespace {
++// Runs during module static initialization, before any core entry
++// point is called and before Azahar creates any thread.
++[[maybe_unused]] const bool shrink_default_pthread_stack = [] {
++    __default_stacksize = 4 * 1024 * 1024;
++    return true;
++}();
++} // namespace
++#endif
++
++// Forward declaration: retro_run (above do_load_game's definition)
++// performs the deferred load on Emscripten (patch 6).
++#ifdef __EMSCRIPTEN__
++#include <cstdio>
++#include <emscripten.h>
++#include <emscripten/heap.h>
++static void HeapCheckpointLR(const char* heapchk_label) {
++    const unsigned heapchk_mb =
++        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
++    char heapchk_msg[96];
++    std::snprintf(heapchk_msg, sizeof(heapchk_msg), "%s heap=%uMB", heapchk_label,
++                  heapchk_mb);
++    LibRetro::DisplayMessage(heapchk_msg);
++    EM_ASM({
++        try {
++            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
++                function() {});
++        } catch (e) {
++        }
++    }, heapchk_label, heapchk_mb);
++}
++#endif
++
++static bool do_load_game();
++
++#ifdef __EMSCRIPTEN__
++#include <exception>
++// Diagnostic: an uncaught C++ exception reaches JS as a bare
++// pointer number; beacon its what() before dying.
++static void BeaconTerminate() {
++    std::string label = "EXC-unknown";
++    try {
++        if (std::current_exception()) {
++            std::rethrow_exception(std::current_exception());
++        }
++    } catch (const std::exception& e) {
++        label = "EXC-";
++        for (const char* p = e.what(); *p && label.size() < 72; ++p) {
++            const char c = *p;
++            label += (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
++                         ? c
++                         : '-';
++        }
++    } catch (...) {
++    }
++    EM_ASM(
++        {
++            var label = UTF8ToString($0);
++            fetch('/heapchk/' + label + '/0', {keepalive : true}).catch(function() {});
++        },
++        label.c_str());
++    std::abort();
++}
++#endif
++
+ void retro_init() {
++#ifdef __EMSCRIPTEN__
++    std::set_terminate(BeaconTerminate);
++#endif
+     emu_instance = new CitraLibRetro();
+     Common::Log::LibRetroStart(LibRetro::GetLoggingBackend());
+     Common::Log::SetGlobalFilter(emu_instance->log_filter);
+@@ -216,6 +289,27 @@ static void UpdateSettings() {
+  * libretro callback; Called every game tick.
+  */
+ void retro_run() {
++#ifdef __EMSCRIPTEN__
++    if (!emu_instance->game_loaded && emu_instance->load_deferred) {
++        // Deferred from context_reset: the HW context is
++        // guaranteed current while retro_run executes.
++        emu_instance->load_deferred = false;
++        emu_instance->game_loaded = do_load_game();
++    }
++#endif
++#ifdef __EMSCRIPTEN__
++    if (emu_instance->game_loaded) {
++        static int heapchk_frame = 0;
++        ++heapchk_frame;
++        if (heapchk_frame == 1) {
++            HeapCheckpointLR("C5-run-frame1");
++        } else if (heapchk_frame == 2) {
++            HeapCheckpointLR("C6-run-frame2");
++        } else if (heapchk_frame == 5) {
++            HeapCheckpointLR("C7-run-frame5");
++        }
++    }
++#endif
+     if (!emu_instance->game_loaded) {
+         // Game failed to load (e.g. encrypted ROM, bad path).
+         // Present an empty frame so RetroArch doesn't hang.
+@@ -379,6 +473,9 @@ static void setup_memory_maps() {
+ }
+ 
+ static bool do_load_game() {
++#ifdef __EMSCRIPTEN__
++    HeapCheckpointLR("C1-do-load-game-entry");
++#endif
+     const Core::System::ResultStatus load_result{
+         Core::System::GetInstance().Load(*emu_instance->emu_window, LibRetro::settings.file_path)};
+ 
+@@ -424,6 +521,9 @@ static bool do_load_game() {
+     }
+ 
+     setup_memory_maps();
++#ifdef __EMSCRIPTEN__
++    HeapCheckpointLR("C4-do-load-game-exit");
++#endif
+ 
+     return true;
+ }
+@@ -481,7 +581,15 @@ static void context_reset() {
+     emu_instance->emu_window->CreateContext();
+ 
+     if (!emu_instance->game_loaded) {
++#ifdef __EMSCRIPTEN__
++        // The web frontend may invoke context_reset before its GL
++        // context is current in the Emscripten GL layer; the
++        // rasterizer's first GL calls would crash there. Defer
++        // the load to the first retro_run (see below).
++        emu_instance->load_deferred = true;
++#else
+         emu_instance->game_loaded = do_load_game();
++#endif
+     } else {
+         // Game is already loaded, just recreate the renderer for the new GL context
+         if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
+@@ -512,6 +620,9 @@ void retro_reset() {
+  */
+ bool retro_load_game(const struct retro_game_info* info) {
+     LOG_INFO(Frontend, "Starting Azahar RetroArch game...");
++#ifdef __EMSCRIPTEN__
++    HeapCheckpointLR("C0-load-game-entry");
++#endif
+ 
+ #if CITRA_ARCH(x86_64) && CITRA_HAS_SSE42
+     if (!Common::GetCPUCaps().sse4_2) {
+@@ -704,6 +815,16 @@ size_t retro_serialize_size() {
+     if (!system.IsPoweredOn())
+         return 0;
+ 
++#ifdef __EMSCRIPTEN__
++    // SaveStateBuffer() serializes the entire system into a growing
++    // memory stream (FCRAM contents included) and ZSTD-compresses it.
++    // RetroArch calls this while setting up a loaded game, and for a
++    // real game the transient allocations exceed 1.5GB, which gets the
++    // page killed under the iOS memory ceiling at game start. Report
++    // savestates as unsupported in web builds instead.
++    return 0;
++#endif
++
+     if (!DrainAsyncOperations(system)) {
+         savestate.reset();
+         return 0;
+diff --git a/src/common/thread.cpp b/src/common/thread.cpp
+index cad2108..feedbdd 100644
+--- a/src/common/thread.cpp
++++ b/src/common/thread.cpp
+@@ -92,7 +92,9 @@ void SetCurrentThreadName(const char* name) {
+ // MinGW with the POSIX threading model does not support pthread_setname_np
+ #if !defined(_WIN32) || defined(_MSC_VER)
+ void SetCurrentThreadName(const char* name) {
+-#ifdef __APPLE__
++#ifdef __EMSCRIPTEN__
++    (void)name;
++#elif defined(__APPLE__)
+     pthread_setname_np(name);
+ #elif defined(__Bitrig__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+     pthread_set_name_np(pthread_self(), name);
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 814863e..a18f55b 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -576,6 +576,8 @@ if (NOT MSVC)
+         arm/fastinterp/fastinterp_decode.cpp
+         arm/fastinterp/fastinterp_flags.h
+         arm/fastinterp/fastinterp_types.h
++        arm/dynarmic/arm_tick_counts.cpp
++        arm/dynarmic/arm_tick_counts.h
+     )
+ endif()
+ 
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 5055607..ba5e971 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -359,6 +359,25 @@ System::ResultStatus System::SingleStep() {
+     return RunLoop(false);
+ }
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <emscripten/heap.h>
++static void HeapCheckpoint(const char* heapchk_label) {
++    const unsigned heapchk_mb =
++        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
++    LOG_CRITICAL(Core, "HEAPCHK {} heap={}MB", heapchk_label, heapchk_mb);
++    EM_ASM({
++        try {
++            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
++                function() {});
++        } catch (e) {
++        }
++    }, heapchk_label, heapchk_mb);
++}
++#else
++static void HeapCheckpoint(const char*) {}
++#endif
++
+ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
+                                   Frontend::EmuWindow* secondary_window) {
+     Settings::ResetTemporaryFrameLimit();
+@@ -467,6 +486,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
+         return init_result;
+     }
+ 
++    HeapCheckpoint("C2-after-init");
+     kernel->UpdateCPUAndMemoryState(program_id, app_mem_mode, app_n3ds_hw_capabilities);
+ 
+     // Restore any parameters that should be carried through a reset.
+@@ -497,6 +517,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
+ 
+     std::shared_ptr<Kernel::Process> process;
+     const Loader::ResultStatus load_result{app_loader->Load(process)};
++    HeapCheckpoint("C3-after-apploader-load");
+     if (Loader::ResultStatus::Success != load_result) {
+         LOG_CRITICAL(Core, "Failed to load ROM (Error {})!", load_result);
+         System::Shutdown();
+@@ -611,6 +632,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+     LOG_DEBUG(HW_Memory, "initialized OK");
+ 
+     memory = std::make_unique<Memory::MemorySystem>(*this);
++    HeapCheckpoint("C2a-after-memory");
+ 
+     timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                                       movie.GetOverrideBaseTicks());
+@@ -650,6 +672,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+     running_core = cpu_cores[0].get();
+ 
+     kernel->SetCPUs(cpu_cores);
++    HeapCheckpoint("C2b-after-cpu-cores");
+     kernel->SetRunningCPU(cpu_cores[0].get());
+ 
+     const auto audio_emulation = Settings::values.audio_emulation.GetValue();
+@@ -680,6 +703,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+     }
+ 
+     custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
++    HeapCheckpoint("C2c-after-services");
+ 
+     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
+     gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
+@@ -687,6 +711,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+         gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
+     });
+ 
++    HeapCheckpoint("C2d-after-gpu");
+     auto plg_ldr = Service::PLGLDR::GetService(*this);
+     if (plg_ldr) {
+         plg_ldr->SetEnabled(Settings::values.plugin_loader_enabled.GetValue());
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index c1dbbd0..341aeb8 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -46,7 +46,11 @@ namespace Memory {
+ 
+ void PageTable::Clear() {
+     pointers.raw.fill(nullptr);
++#ifdef __EMSCRIPTEN__
++    pointers.refs.clear();
++#else
+     pointers.refs.fill(MemoryRef());
++#endif
+     attributes.fill(PageType::Unmapped);
+ }
+ 
+@@ -98,11 +102,24 @@ private:
+     }
+ };
+ 
++// Web builds run under a strict per-process memory ceiling (iOS kills
++// the page when it is exceeded). The 256MB New 3DS FCRAM reservation is
++// only needed for New 3DS titles; when the frontend selected Old 3DS
++// mode, allocate the 128MB Old 3DS FCRAM instead.
++static std::size_t FcramBufferSize() {
++#ifdef __EMSCRIPTEN__
++    if (!Settings::values.is_new_3ds.GetValue()) {
++        return Memory::FCRAM_SIZE;
++    }
++#endif
++    return Memory::FCRAM_N3DS_SIZE;
++}
++
+ class MemorySystem::Impl {
+ public:
+     // Visual Studio would try to allocate these on compile time
+     // if they are std::array which would exceed the memory limit.
+-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
++    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(FcramBufferSize());
+     std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
+     std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
+     std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
+diff --git a/src/core/memory.h b/src/core/memory.h
+index d490734..7ee2c5c 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -9,6 +9,8 @@
+ #include <string>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/vector.hpp>
++#include <boost/serialization/unordered_map.hpp>
++#include <unordered_map>
+ #include "common/common_types.h"
+ #include "common/memory_ref.h"
+ #include "common/swap.h"
+@@ -73,7 +75,15 @@ struct PageTable {
+ 
+             Entry& operator=(MemoryRef value) {
+                 pointers.raw[idx] = value.GetPtr();
++#ifdef __EMSCRIPTEN__
++                if (value) {
++                    pointers.refs[idx] = std::move(value);
++                } else {
++                    pointers.refs.erase(idx);
++                }
++#else
+                 pointers.refs[idx] = std::move(value);
++#endif
+                 return *this;
+             }
+ 
+@@ -91,12 +101,29 @@ struct PageTable {
+         }
+ 
+         const MemoryRef& Ref(std::size_t idx) {
++#ifdef __EMSCRIPTEN__
++            auto it = refs.find(static_cast<VAddr>(idx));
++            if (it != refs.end()) {
++                return it->second;
++            }
++            static const MemoryRef empty_ref{};
++            return empty_ref;
++#else
+             return refs[idx];
++#endif
+         }
+ 
+     private:
+         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
++#ifdef __EMSCRIPTEN__
++        // Sparse storage: a dense 1M-entry MemoryRef array costs
++        // ~40MB per process page table and dozens of processes are
++        // created at boot, which exhausts the web memory ceiling.
++        // Keep only mapped pages (unmapped pages have a null ref).
++        std::unordered_map<VAddr, MemoryRef> refs;
++#else
+         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
++#endif
+         friend struct PageTable;
+     };
+ 
+@@ -136,9 +163,18 @@ private:
+         ar & pointers.refs;
+         ar & attributes;
+         ar & watchpoint_pages_map;
++#ifdef __EMSCRIPTEN__
++        if (Archive::is_loading::value) {
++            pointers.raw.fill(nullptr);
++            for (auto& [page_idx, ref] : pointers.refs) {
++                pointers.raw[page_idx] = ref.GetPtr();
++            }
++        }
++#else
+         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
+             pointers.raw[i] = pointers.refs[i].GetPtr();
+         }
++#endif
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+index 6e50e11..73916a7 100644
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -67,10 +67,29 @@ union CommandHeader {
+ };
+ static_assert(sizeof(CommandHeader) == sizeof(u32), "CommandHeader has incorrect size!");
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <emscripten/heap.h>
++static void HeapBeaconPica(const char* heapchk_label) {
++    const unsigned heapchk_mb =
++        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
++    EM_ASM({
++        try {
++            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
++                function() {});
++        } catch (e) {
++        }
++    }, heapchk_label, heapchk_mb);
++}
++#endif
++
+ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
+     : memory{memory_}, debug_context{std::move(debug_context_)},
+       geometry_pipeline{regs.internal, gs_unit, gs_setup},
+       shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())} {
++#ifdef __EMSCRIPTEN__
++    HeapBeaconPica("C2d0-pica-members-done");
++#endif
+     InitializeRegs();
+     dirty_regs.SetAllDirty();
+ 
+@@ -87,6 +106,9 @@ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext>
+     geometry_pipeline.SetVertexHandler(submit_vertex);
+ 
+     primitive_assembler.Reconfigure(PipelineRegs::TriangleTopology::List);
++#ifdef __EMSCRIPTEN__
++    HeapBeaconPica("C2d1-after-pica");
++#endif
+ }
+ 
+ PicaCore::~PicaCore() = default;
+diff --git a/src/video_core/renderer_software/renderer_software.cpp b/src/video_core/renderer_software/renderer_software.cpp
+index 14aabca..228ae30 100644
+--- a/src/video_core/renderer_software/renderer_software.cpp
++++ b/src/video_core/renderer_software/renderer_software.cpp
+@@ -10,10 +10,30 @@
+ 
+ namespace SwRenderer {
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <emscripten/heap.h>
++static void HeapBeaconSW(const char* heapchk_label) {
++    const unsigned heapchk_mb =
++        static_cast<unsigned>(emscripten_get_heap_size() / 1048576);
++    EM_ASM({
++        try {
++            fetch('/heapchk/' + UTF8ToString($0) + '/' + $1, { keepalive: true }).catch(
++                function() {});
++        } catch (e) {
++        }
++    }, heapchk_label, heapchk_mb);
++}
++#endif
++
+ RendererSoftware::RendererSoftware(Core::System& system, Pica::PicaCore& pica_,
+                                    Frontend::EmuWindow& window)
+     : VideoCore::RendererBase{system, window, nullptr}, memory{system.Memory()}, pica{pica_},
+-      rasterizer{memory, pica} {}
++      rasterizer{memory, pica} {
++#ifdef __EMSCRIPTEN__
++    HeapBeaconSW("C2d2-after-sw-renderer");
++#endif
++}
+ 
+ RendererSoftware::~RendererSoftware() = default;
+ 
