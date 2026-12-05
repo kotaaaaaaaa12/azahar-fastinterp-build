@@ -242,3 +242,11 @@ All patches are idempotent: running this script twice is a no-op.
     (the common case, same surface every frame) is skipped
     entirely. CreateProgram force-sets its defaults so a reused
     program handle cannot inherit stale cached values.
+27. GL port, stage 11 (diagnostic). Four-condition comparison
+    (CPU 100/50/25% and 50% with accurate mul off) showed
+    intro medians 31.9/32.9/41.8/31.4 FPS, but every run
+    page-reloaded after ~150 s at ~1.1 GB heap and the diary
+    selection screen fell to ~11 FPS at every clock. Perf
+    counters (draws, blits, stream/texture upload bytes,
+    programs linked) are beaconed as PERF-d-b-u-t-p per-frame
+    averages every 300 frames to attribute the diary scene.
