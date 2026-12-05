@@ -24,10 +24,19 @@ index 7766b23..04a9d4e 100644
  
  OpenGLCursorRenderer::~OpenGLCursorRenderer() {
 diff --git a/src/video_core/renderer_opengl/gl_blit_helper.cpp b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-index d8d8f03..3da24e9 100644
+index d8d8f03..15d1a31 100644
 --- a/src/video_core/renderer_opengl/gl_blit_helper.cpp
 +++ b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-@@ -45,12 +45,44 @@ OGLSampler CreateSampler(GLenum filter) {
+@@ -2,6 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <array>
++
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+ #include "video_core/rasterizer_cache/pixel_format.h"
+@@ -45,12 +47,110 @@ OGLSampler CreateSampler(GLenum filter) {
      return sampler;
  }
  
@@ -39,28 +48,93 @@ index d8d8f03..3da24e9 100644
 +// by name: the shader rewrite strips layout(location) from
 +// uniforms (illegal in ES 3.00), so the literal locations the
 +// desktop path relies on are not guaranteed.
-+static void SetProgramUniform2f(GLuint program, const char* name, GLfloat x, GLfloat y) {
++// glGetUniformLocation, glGetIntegerv and program switches are
++// all slow in WebGL and SetParams runs per blit, so cache the
++// three locations per program and skip the whole set when the
++// value is unchanged (the common case: same surface every frame).
++struct BlitUniformCache {
++    GLuint program = 0;
++    GLint tex_scale_loc = -1;
++    GLint tex_offset_loc = -1;
++    GLint scale_loc = -1;
++    float tex_scale[2] = {0.f, 0.f};
++    float tex_offset[2] = {0.f, 0.f};
++    float scale = 0.f;
++    bool tex_scale_valid = false;
++    bool tex_offset_valid = false;
++    bool scale_valid = false;
++};
++
++static BlitUniformCache& BlitCacheFor(GLuint program) {
++    static std::array<BlitUniformCache, 16> cache{};
++    static std::size_t cache_size = 0;
++    for (std::size_t i = 0; i < cache_size; ++i) {
++        if (cache[i].program == program) {
++            return cache[i];
++        }
++    }
++    BlitUniformCache entry;
++    entry.program = program;
++    entry.tex_scale_loc = glGetUniformLocation(program, "tex_scale");
++    entry.tex_offset_loc = glGetUniformLocation(program, "tex_offset");
++    entry.scale_loc = glGetUniformLocation(program, "scale");
++    if (cache_size < cache.size()) {
++        cache[cache_size] = entry;
++        return cache[cache_size++];
++    }
++    static BlitUniformCache overflow;
++    overflow = entry;
++    return overflow;
++}
++
++static void SetProgramUniform2f(GLuint program, const char* name, GLfloat x, GLfloat y,
++                                bool force = false) {
++    BlitUniformCache& cache = BlitCacheFor(program);
++    const bool is_scale = name[4] == 's';
++    float* last = is_scale ? cache.tex_scale : cache.tex_offset;
++    bool& valid = is_scale ? cache.tex_scale_valid : cache.tex_offset_valid;
++    if (!force && valid && last[0] == x && last[1] == y) {
++        return;
++    }
++    const GLint location = is_scale ? cache.tex_scale_loc : cache.tex_offset_loc;
 +#ifdef __EMSCRIPTEN__
 +    GLint previous = 0;
 +    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
-+    glUseProgram(program);
-+    glUniform2f(glGetUniformLocation(program, name), x, y);
-+    glUseProgram(static_cast<GLuint>(previous));
++    if (static_cast<GLuint>(previous) != program) {
++        glUseProgram(program);
++    }
++    glUniform2f(location, x, y);
++    if (static_cast<GLuint>(previous) != program) {
++        glUseProgram(static_cast<GLuint>(previous));
++    }
 +#else
-+    glProgramUniform2f(program, glGetUniformLocation(program, name), x, y);
++    glProgramUniform2f(program, location, x, y);
 +#endif
++    last[0] = x;
++    last[1] = y;
++    valid = true;
 +}
 +
 +static void SetProgramUniform1f(GLuint program, const char* name, GLfloat x) {
++    BlitUniformCache& cache = BlitCacheFor(program);
++    if (cache.scale_valid && cache.scale == x) {
++        return;
++    }
 +#ifdef __EMSCRIPTEN__
 +    GLint previous = 0;
 +    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
-+    glUseProgram(program);
-+    glUniform1f(glGetUniformLocation(program, name), x);
-+    glUseProgram(static_cast<GLuint>(previous));
++    if (static_cast<GLuint>(previous) != program) {
++        glUseProgram(program);
++    }
++    glUniform1f(cache.scale_loc, x);
++    if (static_cast<GLuint>(previous) != program) {
++        glUseProgram(static_cast<GLuint>(previous));
++    }
 +#else
-+    glProgramUniform1f(program, glGetUniformLocation(program, name), x);
++    glProgramUniform1f(program, cache.scale_loc, x);
 +#endif
++    cache.scale = x;
++    cache.scale_valid = true;
 +}
 +
  OGLProgram CreateProgram(std::string_view frag, std::string_view debug_name) {
@@ -69,12 +143,13 @@ index d8d8f03..3da24e9 100644
      program.Create(HostShaders::FULL_SCREEN_TRIANGLE_VERT, frag);
 -    glProgramUniform2f(program.handle, 0, 1.f, 1.f);
 -    glProgramUniform2f(program.handle, 1, 0.f, 0.f);
-+    SetProgramUniform2f(program.handle, "tex_scale", 1.f, 1.f);
-+    SetProgramUniform2f(program.handle, "tex_offset", 0.f, 0.f);
++    BlitCacheFor(program.handle).scale_valid = false;
++    SetProgramUniform2f(program.handle, "tex_scale", 1.f, 1.f, true);
++    SetProgramUniform2f(program.handle, "tex_offset", 0.f, 0.f, true);
      return program;
  }
  
-@@ -121,8 +153,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -121,8 +221,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
          glActiveTexture(GL_TEXTURE1);
  
          if (multisample) {
@@ -86,7 +161,7 @@ index d8d8f03..3da24e9 100644
  
          } else {
              glTexStorage2D(textarget, 1, GL_DEPTH24_STENCIL8, temp_extent.width,
-@@ -137,9 +172,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -137,9 +240,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
  
      glActiveTexture(GL_TEXTURE1);
      if (!use_texture_view) {
@@ -99,7 +174,7 @@ index d8d8f03..3da24e9 100644
      }
      glTexParameteri(textarget, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
  
-@@ -281,9 +319,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
+@@ -281,9 +387,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
      auto LUMAD = setup_temp_tex(GL_R16F, GL_RED, temp_rect.GetWidth(), temp_rect.GetHeight());
  
      // Copy to SRC
@@ -112,7 +187,7 @@ index d8d8f03..3da24e9 100644
  
      state.texture_units[0].texture_2d = SRC.tex.handle;
      state.texture_units[1].texture_2d = LUMAD.tex.handle;
-@@ -333,7 +374,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -333,7 +442,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
      SCOPE_EXIT({ prev_state.Apply(); });
      state.texture_units[0].texture_2d = surface.Handle(0);
      state.texture_units[0].target = GL_TEXTURE_2D;
@@ -121,7 +196,7 @@ index d8d8f03..3da24e9 100644
      SetParams(xbrz_program, surface.RealExtent(false), blit.src_rect);
      Draw(xbrz_program, surface.Handle(), draw_fbo.handle, blit.dst_level, blit.dst_rect);
  }
-@@ -349,13 +390,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -349,13 +458,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
  
  void BlitHelper::SetParams(OGLProgram& program, const VideoCore::Extent& src_extent,
                             Common::Rectangle<u32> src_rect) {
