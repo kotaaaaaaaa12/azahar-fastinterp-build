@@ -233,3 +233,12 @@ All patches are idempotent: running this script twice is a no-op.
     Both fixed. Blit-helper uniforms (tex_scale/tex_offset/
     scale) are now set by name instead of literal locations,
     which the shader rewrite no longer guarantees.
+26. GL port, stage 10. Stage 9 removed the triangular garbage
+    but FPS fell back to ~15 in the same intro. The only hot
+    change was blit uniforms resolved by name on every blit:
+    glGetUniformLocation plus glGetIntegerv and two program
+    switches per uniform, twice per SetParams. Locations are
+    now cached per program, and a set whose value is unchanged
+    (the common case, same surface every frame) is skipped
+    entirely. CreateProgram force-sets its defaults so a reused
+    program handle cannot inherit stale cached values.
