@@ -24,10 +24,10 @@ index 7766b23..04a9d4e 100644
  
  OpenGLCursorRenderer::~OpenGLCursorRenderer() {
 diff --git a/src/video_core/renderer_opengl/gl_blit_helper.cpp b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-index d8d8f03..40d730f 100644
+index d8d8f03..3da24e9 100644
 --- a/src/video_core/renderer_opengl/gl_blit_helper.cpp
 +++ b/src/video_core/renderer_opengl/gl_blit_helper.cpp
-@@ -45,12 +45,41 @@ OGLSampler CreateSampler(GLenum filter) {
+@@ -45,12 +45,44 @@ OGLSampler CreateSampler(GLenum filter) {
      return sampler;
  }
  
@@ -35,28 +35,31 @@ index d8d8f03..40d730f 100644
 +// (the loaded function pointer is invalid and calling it traps).
 +// On Emscripten, bind the program and set the uniform the ES 3.00
 +// way instead, restoring the previous binding afterwards so the
-+// OpenGLState tracker is never desynced.
-+static void SetProgramUniform2f(GLuint program, GLint location, GLfloat x, GLfloat y) {
++// OpenGLState tracker is never desynced. Locations are resolved
++// by name: the shader rewrite strips layout(location) from
++// uniforms (illegal in ES 3.00), so the literal locations the
++// desktop path relies on are not guaranteed.
++static void SetProgramUniform2f(GLuint program, const char* name, GLfloat x, GLfloat y) {
 +#ifdef __EMSCRIPTEN__
 +    GLint previous = 0;
 +    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
 +    glUseProgram(program);
-+    glUniform2f(location, x, y);
++    glUniform2f(glGetUniformLocation(program, name), x, y);
 +    glUseProgram(static_cast<GLuint>(previous));
 +#else
-+    glProgramUniform2f(program, location, x, y);
++    glProgramUniform2f(program, glGetUniformLocation(program, name), x, y);
 +#endif
 +}
 +
-+static void SetProgramUniform1f(GLuint program, GLint location, GLfloat x) {
++static void SetProgramUniform1f(GLuint program, const char* name, GLfloat x) {
 +#ifdef __EMSCRIPTEN__
 +    GLint previous = 0;
 +    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
 +    glUseProgram(program);
-+    glUniform1f(location, x);
++    glUniform1f(glGetUniformLocation(program, name), x);
 +    glUseProgram(static_cast<GLuint>(previous));
 +#else
-+    glProgramUniform1f(program, location, x);
++    glProgramUniform1f(program, glGetUniformLocation(program, name), x);
 +#endif
 +}
 +
@@ -66,12 +69,12 @@ index d8d8f03..40d730f 100644
      program.Create(HostShaders::FULL_SCREEN_TRIANGLE_VERT, frag);
 -    glProgramUniform2f(program.handle, 0, 1.f, 1.f);
 -    glProgramUniform2f(program.handle, 1, 0.f, 0.f);
-+    SetProgramUniform2f(program.handle, 0, 1.f, 1.f);
-+    SetProgramUniform2f(program.handle, 1, 0.f, 0.f);
++    SetProgramUniform2f(program.handle, "tex_scale", 1.f, 1.f);
++    SetProgramUniform2f(program.handle, "tex_offset", 0.f, 0.f);
      return program;
  }
  
-@@ -121,8 +150,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -121,8 +153,11 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
          glActiveTexture(GL_TEXTURE1);
  
          if (multisample) {
@@ -83,7 +86,7 @@ index d8d8f03..40d730f 100644
  
          } else {
              glTexStorage2D(textarget, 1, GL_DEPTH24_STENCIL8, temp_extent.width,
-@@ -137,9 +169,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -137,9 +172,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
  
      glActiveTexture(GL_TEXTURE1);
      if (!use_texture_view) {
@@ -96,7 +99,7 @@ index d8d8f03..40d730f 100644
      }
      glTexParameteri(textarget, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
  
-@@ -281,9 +316,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
+@@ -281,9 +319,12 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
      auto LUMAD = setup_temp_tex(GL_R16F, GL_RED, temp_rect.GetWidth(), temp_rect.GetHeight());
  
      // Copy to SRC
@@ -109,35 +112,36 @@ index d8d8f03..40d730f 100644
  
      state.texture_units[0].texture_2d = SRC.tex.handle;
      state.texture_units[1].texture_2d = LUMAD.tex.handle;
-@@ -333,7 +371,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -333,7 +374,7 @@ void BlitHelper::FilterXbrz(Surface& surface, const VideoCore::TextureBlit& blit
      SCOPE_EXIT({ prev_state.Apply(); });
      state.texture_units[0].texture_2d = surface.Handle(0);
      state.texture_units[0].target = GL_TEXTURE_2D;
 -    glProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));
-+    SetProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));
++    SetProgramUniform1f(xbrz_program.handle, "scale", static_cast<GLfloat>(surface.res_scale));
      SetParams(xbrz_program, surface.RealExtent(false), blit.src_rect);
      Draw(xbrz_program, surface.Handle(), draw_fbo.handle, blit.dst_level, blit.dst_rect);
  }
-@@ -349,13 +387,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
+@@ -349,13 +390,13 @@ void BlitHelper::FilterMMPX(Surface& surface, const VideoCore::TextureBlit& blit
  
  void BlitHelper::SetParams(OGLProgram& program, const VideoCore::Extent& src_extent,
                             Common::Rectangle<u32> src_rect) {
 -    glProgramUniform2f(
+-        program.handle, 0,
 +    SetProgramUniform2f(
-         program.handle, 0,
++        program.handle, "tex_scale",
          static_cast<float>(src_rect.right - src_rect.left) / static_cast<float>(src_extent.width),
          static_cast<float>(src_rect.top - src_rect.bottom) / static_cast<float>(src_extent.height));
 -    glProgramUniform2f(program.handle, 1,
 -                       static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
 -                       static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));
-+    SetProgramUniform2f(program.handle, 1,
++    SetProgramUniform2f(program.handle, "tex_offset",
 +                          static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
 +                          static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));
  }
  
  void BlitHelper::Draw(OGLProgram& program, GLuint dst_tex, GLuint dst_fbo, u32 dst_level,
 diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
-index 4cc7777..84ebd70 100644
+index 4cc7777..bbc24f2 100644
 --- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
 +++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
 @@ -30,9 +30,16 @@ using VideoCore::SurfaceType;
@@ -230,11 +234,10 @@ index 4cc7777..84ebd70 100644
  }
  
  RasterizerOpenGL::~RasterizerOpenGL() = default;
-@@ -533,6 +576,30 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+@@ -533,6 +576,29 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
              memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
                                        regs.pipeline.index_array.offset);
          std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
-+        std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
 +#ifdef __EMSCRIPTEN__
 +        // WebGL2 has no base-vertex draw; rebase the indices to zero
 +        // while copying (the vertex buffer starts at
@@ -261,15 +264,14 @@ index 4cc7777..84ebd70 100644
          std::memcpy(buffer_ptr, index_data, index_buffer_size);
          index_buffer.Unmap(index_buffer_size);
  
-@@ -542,7 +609,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+@@ -542,6 +608,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
                                        index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                        reinterpret_cast<const void*>(buffer_offset),
                                        -static_cast<GLint>(vertex_array_info.vs_input_index_min));
--    } else {
 +#endif
+     } else {
          glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
      }
-     return true;
 @@ -921,6 +988,37 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
      return true;
  }
