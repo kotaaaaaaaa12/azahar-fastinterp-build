@@ -287,3 +287,10 @@ All patches are idempotent: running this script twice is a no-op.
     histogram per 300-frame window (buckets <8, 8-17,
     17-25, 25-40, 40-80, >80 ms) to tell steady pacing
     apart from periodic stalls.
+33. GL port, stage 17 (diagnostic). Stage 16 histogram:
+    frame periods are bimodal — about half the frames are
+    fast (<17 ms) and the rest stall at 25-80+ ms, which
+    is not steady pacing. LibRetro::SubmitAudio now drops
+    all samples on Emscripten, to test whether frontend
+    audio-sync waits are the stalls. The game will be
+    silent in this build.
