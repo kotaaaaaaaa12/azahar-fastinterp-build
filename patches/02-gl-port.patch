@@ -230,10 +230,10 @@ index d8d8f03..a26da1a 100644
  
 diff --git a/src/video_core/renderer_opengl/gl_perf_counters.h b/src/video_core/renderer_opengl/gl_perf_counters.h
 new file mode 100644
-index 0000000..8e88d7e
+index 0000000..5d6804e
 --- /dev/null
 +++ b/src/video_core/renderer_opengl/gl_perf_counters.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -250,6 +250,7 @@ index 0000000..8e88d7e
 +inline unsigned long long stream_upload_bytes = 0;
 +inline unsigned long long texture_upload_bytes = 0;
 +inline unsigned long long programs_linked = 0;
++inline unsigned long long texture_copies = 0;
 +} // namespace OpenGL::Perf
 diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
 index 4cc7777..3707e64 100644
@@ -1124,7 +1125,7 @@ index 8b3e29f..2b6413d 100644
  
  } // namespace OpenGL
 diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.cpp b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
-index 5ccfe01..9873d9e 100644
+index 5ccfe01..669e48e 100644
 --- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
 +++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
 @@ -7,6 +7,7 @@
@@ -1183,12 +1184,30 @@ index 5ccfe01..9873d9e 100644
      }
      return true;
  }
-@@ -315,10 +329,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+@@ -315,10 +329,31 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
          dest.texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
  
      for (const auto& copy : copies) {
-+// no glCopyImageSubData in CopyTextures on Emscripten (WebGL2)
-+#ifndef __EMSCRIPTEN__
++#ifdef __EMSCRIPTEN__
++        // No glCopyImageSubData in WebGL2: copy through an FBO blit
++        // instead. Skipping the copy left the destination stale and
++        // the surface cache re-uploading it from the CPU every frame.
++        ++Perf::texture_copies;
++        OpenGLState state = OpenGLState::GetCurState();
++        state.scissor.enabled = false;
++        state.draw.read_framebuffer = read_fbos[FboIndex(source.type)].handle;
++        state.draw.draw_framebuffer = draw_fbos[FboIndex(dest.type)].handle;
++        state.Apply();
++        source.Attach(GL_READ_FRAMEBUFFER, copy.src_level, copy.src_layer);
++        dest.Attach(GL_DRAW_FRAMEBUFFER, copy.dst_level, copy.dst_layer);
++        glBlitFramebuffer(copy.src_offset.x, copy.src_offset.y,
++                          copy.src_offset.x + static_cast<GLint>(copy.extent.width),
++                          copy.src_offset.y + static_cast<GLint>(copy.extent.height),
++                          copy.dst_offset.x, copy.dst_offset.y,
++                          copy.dst_offset.x + static_cast<GLint>(copy.extent.width),
++                          copy.dst_offset.y + static_cast<GLint>(copy.extent.height),
++                          MakeBufferMask(source.type), GL_NEAREST);
++#else
          glCopyImageSubData(source.Handle(), src_textarget, copy.src_level, copy.src_offset.x,
                             copy.src_offset.y, copy.src_layer, dest.Handle(), dest_textarget,
                             copy.dst_level, copy.dst_offset.x, copy.dst_offset.y, copy.dst_layer,
@@ -1197,19 +1216,40 @@ index 5ccfe01..9873d9e 100644
      }
      return true;
  }
-@@ -450,8 +467,11 @@ GLuint Surface::CopyHandle() noexcept {
+@@ -450,8 +485,32 @@ GLuint Surface::CopyHandle() noexcept {
      for (u32 level = 0; level < levels; level++) {
          const u32 width = GetScaledWidth() >> level;
          const u32 height = GetScaledHeight() >> level;
-+// no glCopyImageSubData in CopyHandle on Emscripten (WebGL2)
-+#ifndef __EMSCRIPTEN__
++#ifdef __EMSCRIPTEN__
++        // FBO blit fallback, same as CopyTextures above.
++        ++Perf::texture_copies;
++        OpenGLState state = OpenGLState::GetCurState();
++        state.scissor.enabled = false;
++        state.draw.read_framebuffer = runtime->read_fbos[FboIndex(type)].handle;
++        state.draw.draw_framebuffer = runtime->draw_fbos[FboIndex(type)].handle;
++        state.Apply();
++        Attach(GL_READ_FRAMEBUFFER, level, 0, 1);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,
++                               type == SurfaceType::Color || type == SurfaceType::Texture ||
++                                       type == SurfaceType::Fill
++                                   ? GL_COLOR_ATTACHMENT0
++                                   : GL_DEPTH_ATTACHMENT,
++                               GL_TEXTURE_2D, copy_texture.handle, static_cast<GLint>(level));
++        if (type == SurfaceType::DepthStencil) {
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
++                                   copy_texture.handle, static_cast<GLint>(level));
++        }
++        glBlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0, 0,
++                          static_cast<GLint>(width), static_cast<GLint>(height),
++                          MakeBufferMask(type), GL_NEAREST);
++#else
          glCopyImageSubData(Handle(1), GL_TEXTURE_2D, level, 0, 0, 0, copy_texture.handle,
                             GL_TEXTURE_2D, level, 0, 0, 0, width, height, 1);
 +#endif
      }
  
      return copy_texture.handle;
-@@ -470,6 +490,8 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
+@@ -470,6 +529,8 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
      glActiveTexture(TEMP_UNIT);
      glBindTexture(GL_TEXTURE_2D, Handle(0));
  
@@ -1218,7 +1258,7 @@ index 5ccfe01..9873d9e 100644
      glTexSubImage2D(GL_TEXTURE_2D, upload.texture_level, upload.texture_rect.left,
                      upload.texture_rect.bottom, unscaled_width, unscaled_height, tuple.format,
                      tuple.type, staging.mapped.data());
-@@ -591,10 +613,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -591,10 +652,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
      const bool has_sub_image = driver->HasArbGetTextureSubImage();
      if (has_sub_image) {
          const GLsizei buf_size = static_cast<GLsizei>(staging.mapped.size());
@@ -1232,7 +1272,7 @@ index 5ccfe01..9873d9e 100644
          return true;
      } else if (is_full_download) {
          // This should only trigger for full texture downloads in oldish intel drivers
-@@ -604,8 +629,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -604,8 +668,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
          state.texture_units[0].target = GL_TEXTURE_2D;
          state.Apply();
  
@@ -1244,7 +1284,7 @@ index 5ccfe01..9873d9e 100644
  
          return true;
      }
-@@ -728,10 +756,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
+@@ -728,10 +795,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
      state.Apply();
  
      if (shadow_rendering) {
