@@ -37,7 +37,7 @@ index e28f994..215b3f2 100644
    target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)
    target_compile_definitions(citra_core PRIVATE HAVE_LIBRETRO_VFS)
 diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
-index 54df4dc..461306f 100644
+index 54df4dc..0910c19 100644
 --- a/src/citra_libretro/citra_libretro.cpp
 +++ b/src/citra_libretro/citra_libretro.cpp
 @@ -13,6 +13,7 @@
@@ -135,7 +135,7 @@ index 54df4dc..461306f 100644
      emu_instance = new CitraLibRetro();
      Common::Log::LibRetroStart(LibRetro::GetLoggingBackend());
      Common::Log::SetGlobalFilter(emu_instance->log_filter);
-@@ -216,6 +290,46 @@ static void UpdateSettings() {
+@@ -216,6 +290,50 @@ static void UpdateSettings() {
   * libretro callback; Called every game tick.
   */
  void retro_run() {
@@ -163,18 +163,22 @@ index 54df4dc..461306f 100644
 +        if (heapchk_frame % 300 == 0) {
 +            using namespace OpenGL::Perf;
 +            static unsigned long long last_draws = 0, last_blits = 0, last_stream = 0,
-+                                      last_tex = 0;
++                                      last_tex = 0, last_downloads = 0, last_dl_bytes = 0;
 +            char perf_label[96];
 +            std::snprintf(perf_label, sizeof(perf_label),
-+                          "PERF-d%llu-b%llu-u%llu-t%llu-p%llu-c%llu",
++                          "PERF-d%llu-b%llu-u%llu-t%llu-p%llu-c%llu-w%llu-%llu",
 +                          (draws - last_draws) / 300, (blits - last_blits) / 300,
 +                          (stream_upload_bytes - last_stream) / 300 / 1024,
 +                          (texture_upload_bytes - last_tex) / 300 / 1024,
-+                          programs_linked, texture_copies);
++                          programs_linked, texture_copies,
++                          (downloads - last_downloads) / 300,
++                          (download_bytes - last_dl_bytes) / 300 / 1024);
 +            last_draws = draws;
 +            last_blits = blits;
 +            last_stream = stream_upload_bytes;
 +            last_tex = texture_upload_bytes;
++            last_downloads = downloads;
++            last_dl_bytes = download_bytes;
 +            HeapCheckpointLR(perf_label);
 +        }
 +    }
@@ -182,7 +186,7 @@ index 54df4dc..461306f 100644
      if (!emu_instance->game_loaded) {
          // Game failed to load (e.g. encrypted ROM, bad path).
          // Present an empty frame so RetroArch doesn't hang.
-@@ -379,6 +493,9 @@ static void setup_memory_maps() {
+@@ -379,6 +497,9 @@ static void setup_memory_maps() {
  }
  
  static bool do_load_game() {
@@ -192,7 +196,7 @@ index 54df4dc..461306f 100644
      const Core::System::ResultStatus load_result{
          Core::System::GetInstance().Load(*emu_instance->emu_window, LibRetro::settings.file_path)};
  
-@@ -424,6 +541,9 @@ static bool do_load_game() {
+@@ -424,6 +545,9 @@ static bool do_load_game() {
      }
  
      setup_memory_maps();
@@ -202,7 +206,7 @@ index 54df4dc..461306f 100644
  
      return true;
  }
-@@ -481,7 +601,15 @@ static void context_reset() {
+@@ -481,7 +605,15 @@ static void context_reset() {
      emu_instance->emu_window->CreateContext();
  
      if (!emu_instance->game_loaded) {
@@ -218,7 +222,7 @@ index 54df4dc..461306f 100644
      } else {
          // Game is already loaded, just recreate the renderer for the new GL context
          if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
-@@ -512,6 +640,9 @@ void retro_reset() {
+@@ -512,6 +644,9 @@ void retro_reset() {
   */
  bool retro_load_game(const struct retro_game_info* info) {
      LOG_INFO(Frontend, "Starting Azahar RetroArch game...");
@@ -228,7 +232,7 @@ index 54df4dc..461306f 100644
  
  #if CITRA_ARCH(x86_64) && CITRA_HAS_SSE42
      if (!Common::GetCPUCaps().sse4_2) {
-@@ -704,6 +835,16 @@ size_t retro_serialize_size() {
+@@ -704,6 +839,16 @@ size_t retro_serialize_size() {
      if (!system.IsPoweredOn())
          return 0;
  
