@@ -258,3 +258,11 @@ All patches are idempotent: running this script twice is a no-op.
     surfaces stale and the cache re-uploading them from the
     CPU every frame. Both now copy through an FBO blit, and
     the PERF beacon gains a cumulative copies field (-c).
+29. GL port, stage 13 (diagnostic). Stage 12 result: the
+    copies counter stayed at 0 for the whole run — texture
+    copies are never used by this game, so the 273-819
+    KB/frame uploads are genuine surface uploads. The PERF
+    beacon gains download counters (-w<count>-<KB/frame>):
+    Surface::Download falls back to FBO glReadPixels, a
+    pipeline stall per call, and is the next suspect for
+    the diary scene's ~11 FPS.
