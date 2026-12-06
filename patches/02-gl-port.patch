@@ -230,10 +230,10 @@ index d8d8f03..a26da1a 100644
  
 diff --git a/src/video_core/renderer_opengl/gl_perf_counters.h b/src/video_core/renderer_opengl/gl_perf_counters.h
 new file mode 100644
-index 0000000..5e201a4
+index 0000000..a8415d0
 --- /dev/null
 +++ b/src/video_core/renderer_opengl/gl_perf_counters.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -257,6 +257,7 @@ index 0000000..5e201a4
 +inline unsigned long long download_bytes = 0;
 +inline unsigned long long run_ns = 0;
 +inline unsigned long long body_ns = 0;
++inline unsigned long long period_buckets[6] = {};
 +inline unsigned long long period_ns = 0;
 +inline unsigned long long upload_ns = 0;
 +inline unsigned long long draw_ns = 0;
