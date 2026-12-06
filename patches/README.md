@@ -266,3 +266,10 @@ All patches are idempotent: running this script twice is a no-op.
     Surface::Download falls back to FBO glReadPixels, a
     pipeline stall per call, and is the next suspect for
     the diary scene's ~11 FPS.
+30. GL port, stage 14 (diagnostic). Stage 13 result:
+    downloads also stayed at 0 — every GL-side counter
+    (draws, blits, copies, downloads) is near zero while
+    texture uploads remain 300-800 KB/frame. A second
+    beacon, PERF2, now reports wall time per frame in
+    tenths of a millisecond: r = emulation RunLoop,
+    u = surface upload, d = rasterizer draw, p = present.
