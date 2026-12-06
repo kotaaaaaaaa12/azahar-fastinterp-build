@@ -37,7 +37,7 @@ index e28f994..215b3f2 100644
    target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)
    target_compile_definitions(citra_core PRIVATE HAVE_LIBRETRO_VFS)
 diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
-index 54df4dc..5741f42 100644
+index 54df4dc..461306f 100644
 --- a/src/citra_libretro/citra_libretro.cpp
 +++ b/src/citra_libretro/citra_libretro.cpp
 @@ -13,6 +13,7 @@
@@ -166,11 +166,11 @@ index 54df4dc..5741f42 100644
 +                                      last_tex = 0;
 +            char perf_label[96];
 +            std::snprintf(perf_label, sizeof(perf_label),
-+                          "PERF-d%llu-b%llu-u%llu-t%llu-p%llu",
++                          "PERF-d%llu-b%llu-u%llu-t%llu-p%llu-c%llu",
 +                          (draws - last_draws) / 300, (blits - last_blits) / 300,
 +                          (stream_upload_bytes - last_stream) / 300 / 1024,
 +                          (texture_upload_bytes - last_tex) / 300 / 1024,
-+                          programs_linked);
++                          programs_linked, texture_copies);
 +            last_draws = draws;
 +            last_blits = blits;
 +            last_stream = stream_upload_bytes;
