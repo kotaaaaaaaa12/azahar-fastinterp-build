@@ -230,10 +230,10 @@ index d8d8f03..a26da1a 100644
  
 diff --git a/src/video_core/renderer_opengl/gl_perf_counters.h b/src/video_core/renderer_opengl/gl_perf_counters.h
 new file mode 100644
-index 0000000..5d6804e
+index 0000000..ef75103
 --- /dev/null
 +++ b/src/video_core/renderer_opengl/gl_perf_counters.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,20 @@
 +// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -251,6 +251,8 @@ index 0000000..5d6804e
 +inline unsigned long long texture_upload_bytes = 0;
 +inline unsigned long long programs_linked = 0;
 +inline unsigned long long texture_copies = 0;
++inline unsigned long long downloads = 0;
++inline unsigned long long download_bytes = 0;
 +} // namespace OpenGL::Perf
 diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
 index 4cc7777..3707e64 100644
@@ -1125,7 +1127,7 @@ index 8b3e29f..2b6413d 100644
  
  } // namespace OpenGL
 diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.cpp b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
-index 5ccfe01..669e48e 100644
+index 5ccfe01..d398a46 100644
 --- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
 +++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
 @@ -7,6 +7,7 @@
@@ -1258,7 +1260,17 @@ index 5ccfe01..669e48e 100644
      glTexSubImage2D(GL_TEXTURE_2D, upload.texture_level, upload.texture_rect.left,
                      upload.texture_rect.bottom, unscaled_width, unscaled_height, tuple.format,
                      tuple.type, staging.mapped.data());
-@@ -591,10 +652,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -533,6 +594,9 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
+ void Surface::Download(const VideoCore::BufferTextureCopy& download,
+                        const VideoCore::StagingData& staging) {
+     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::Download");
++    ++Perf::downloads;
++    Perf::download_bytes += static_cast<unsigned long long>(
++        download.texture_rect.GetWidth() * download.texture_rect.GetHeight() * 4);
+ 
+     ASSERT(stride * GetFormatBytesPerPixel(pixel_format) % 4 == 0);
+ 
+@@ -591,10 +655,13 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
      const bool has_sub_image = driver->HasArbGetTextureSubImage();
      if (has_sub_image) {
          const GLsizei buf_size = static_cast<GLsizei>(staging.mapped.size());
@@ -1272,7 +1284,7 @@ index 5ccfe01..669e48e 100644
          return true;
      } else if (is_full_download) {
          // This should only trigger for full texture downloads in oldish intel drivers
-@@ -604,8 +668,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+@@ -604,8 +671,11 @@ bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
          state.texture_units[0].target = GL_TEXTURE_2D;
          state.Apply();
  
@@ -1284,7 +1296,7 @@ index 5ccfe01..669e48e 100644
  
          return true;
      }
-@@ -728,10 +795,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
+@@ -728,10 +798,13 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
      state.Apply();
  
      if (shadow_rendering) {
