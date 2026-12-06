@@ -280,3 +280,10 @@ All patches are idempotent: running this script twice is a no-op.
     outside the RunLoop. PERF3 adds the retro_run period
     (start to start) and body time; period minus body is
     time the frontend spends between core calls.
+32. GL port, stage 16 (diagnostic). Site-side tests ruled
+    out presenting (quarter-resolution canvas, stage
+    2.24.36) and VSync (setVSync(0), 2.24.37): the
+    period/body split did not move. PERF4 adds a period
+    histogram per 300-frame window (buckets <8, 8-17,
+    17-25, 25-40, 40-80, >80 ms) to tell steady pacing
+    apart from periodic stalls.
