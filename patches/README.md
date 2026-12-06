@@ -273,3 +273,10 @@ All patches are idempotent: running this script twice is a no-op.
     beacon, PERF2, now reports wall time per frame in
     tenths of a millisecond: r = emulation RunLoop,
     u = surface upload, d = rasterizer draw, p = present.
+31. GL port, stage 15 (diagnostic). Stage 14 result: the
+    RunLoop takes 2.9-8.4 ms per frame while uploads take
+    ~0.05 ms, draws ~0.2 ms and present ~0 — the core side
+    fits in a 60 FPS budget, so the missing frame time is
+    outside the RunLoop. PERF3 adds the retro_run period
+    (start to start) and body time; period minus body is
+    time the frontend spends between core calls.
