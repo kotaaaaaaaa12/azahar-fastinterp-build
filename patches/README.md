@@ -250,3 +250,11 @@ All patches are idempotent: running this script twice is a no-op.
     counters (draws, blits, stream/texture upload bytes,
     programs linked) are beaconed as PERF-d-b-u-t-p per-frame
     averages every 300 frames to attribute the diary scene.
+28. GL port, stage 12. Stage 11 counters: draws ~0-5/frame,
+    blits 0, programs linked stuck at 19, stream uploads
+    small — but texture uploads of 273-819 KB per frame.
+    CopyTextures and Surface::CopyHandle were still skipped
+    on Emscripten (no glCopyImageSubData), leaving copied
+    surfaces stale and the cache re-uploading them from the
+    CPU every frame. Both now copy through an FBO blit, and
+    the PERF beacon gains a cumulative copies field (-c).
