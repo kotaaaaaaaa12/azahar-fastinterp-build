@@ -37,7 +37,7 @@ index e28f994..215b3f2 100644
    target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)
    target_compile_definitions(citra_core PRIVATE HAVE_LIBRETRO_VFS)
 diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
-index 54df4dc..0910c19 100644
+index 54df4dc..dc5c02b 100644
 --- a/src/citra_libretro/citra_libretro.cpp
 +++ b/src/citra_libretro/citra_libretro.cpp
 @@ -13,6 +13,7 @@
@@ -135,7 +135,7 @@ index 54df4dc..0910c19 100644
      emu_instance = new CitraLibRetro();
      Common::Log::LibRetroStart(LibRetro::GetLoggingBackend());
      Common::Log::SetGlobalFilter(emu_instance->log_filter);
-@@ -216,6 +290,50 @@ static void UpdateSettings() {
+@@ -216,6 +290,63 @@ static void UpdateSettings() {
   * libretro callback; Called every game tick.
   */
  void retro_run() {
@@ -180,13 +180,45 @@ index 54df4dc..0910c19 100644
 +            last_downloads = downloads;
 +            last_dl_bytes = download_bytes;
 +            HeapCheckpointLR(perf_label);
++            static unsigned long long last_run_ns = 0, last_upload_ns = 0, last_draw_ns = 0,
++                                      last_present_ns = 0;
++            char perf2_label[96];
++            std::snprintf(perf2_label, sizeof(perf2_label), "PERF2-r%llu-u%llu-d%llu-p%llu",
++                          (run_ns - last_run_ns) / 300000,
++                          (upload_ns - last_upload_ns) / 300000,
++                          (draw_ns - last_draw_ns) / 300000,
++                          (present_ns - last_present_ns) / 300000);
++            last_run_ns = run_ns;
++            last_upload_ns = upload_ns;
++            last_draw_ns = draw_ns;
++            last_present_ns = present_ns;
++            HeapCheckpointLR(perf2_label);
 +        }
 +    }
 +#endif
      if (!emu_instance->game_loaded) {
          // Game failed to load (e.g. encrypted ROM, bad path).
          // Present an empty frame so RetroArch doesn't hang.
-@@ -379,6 +497,9 @@ static void setup_memory_maps() {
+@@ -285,6 +416,7 @@ void retro_run() {
+         Core::System::GetInstance().RegisterCoreLoopThreadId();
+     }
+ 
++    const auto perf_run_t0 = std::chrono::steady_clock::now();
+     while (!emu_instance->emu_window->HasSubmittedFrame()) {
+         auto result = Core::System::GetInstance().RunLoop();
+ 
+@@ -314,6 +446,10 @@ void retro_run() {
+             LibRetro::DisplayMessage(msg.c_str());
+         }
+     }
++    OpenGL::Perf::run_ns += static_cast<unsigned long long>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - perf_run_t0)
++            .count());
+ }
+ 
+ static void setup_memory_maps() {
+@@ -379,6 +515,9 @@ static void setup_memory_maps() {
  }
  
  static bool do_load_game() {
@@ -196,7 +228,7 @@ index 54df4dc..0910c19 100644
      const Core::System::ResultStatus load_result{
          Core::System::GetInstance().Load(*emu_instance->emu_window, LibRetro::settings.file_path)};
  
-@@ -424,6 +545,9 @@ static bool do_load_game() {
+@@ -424,6 +563,9 @@ static bool do_load_game() {
      }
  
      setup_memory_maps();
@@ -206,7 +238,7 @@ index 54df4dc..0910c19 100644
  
      return true;
  }
-@@ -481,7 +605,15 @@ static void context_reset() {
+@@ -481,7 +623,15 @@ static void context_reset() {
      emu_instance->emu_window->CreateContext();
  
      if (!emu_instance->game_loaded) {
@@ -222,7 +254,7 @@ index 54df4dc..0910c19 100644
      } else {
          // Game is already loaded, just recreate the renderer for the new GL context
          if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
-@@ -512,6 +644,9 @@ void retro_reset() {
+@@ -512,6 +662,9 @@ void retro_reset() {
   */
  bool retro_load_game(const struct retro_game_info* info) {
      LOG_INFO(Frontend, "Starting Azahar RetroArch game...");
@@ -232,7 +264,7 @@ index 54df4dc..0910c19 100644
  
  #if CITRA_ARCH(x86_64) && CITRA_HAS_SSE42
      if (!Common::GetCPUCaps().sse4_2) {
-@@ -704,6 +839,16 @@ size_t retro_serialize_size() {
+@@ -704,6 +857,16 @@ size_t retro_serialize_size() {
      if (!system.IsPoweredOn())
          return 0;
  
