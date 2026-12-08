@@ -294,3 +294,13 @@ All patches are idempotent: running this script twice is a no-op.
     all samples on Emscripten, to test whether frontend
     audio-sync waits are the stalls. The game will be
     silent in this build.
+34. GL port, stage 18. Audio restored: the silent build
+    changed nothing, so audio-sync waits are ruled out.
+    cores.json requireThreads is flipped to false so the
+    workflow also links the unthreaded azahar-wasm.data:
+    the threaded core runs RetroArch in a worker and the
+    frame stalls live in the worker/main-thread handoff,
+    so removing the handoff is the next test. (Note:
+    build.sh's cmake path only ever built the threaded
+    .bc; the unthreaded link may fail — check the
+    artifact for azahar-wasm.data.)
