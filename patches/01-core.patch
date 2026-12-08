@@ -328,26 +328,6 @@ index 54df4dc..ecc7b0d 100644
      if (!DrainAsyncOperations(system)) {
          savestate.reset();
          return 0;
-diff --git a/src/citra_libretro/environment.cpp b/src/citra_libretro/environment.cpp
-index 72aa8d4..4b51559 100644
---- a/src/citra_libretro/environment.cpp
-+++ b/src/citra_libretro/environment.cpp
-@@ -273,7 +273,15 @@ void retro_get_system_info(struct retro_system_info* info) {
- }
- 
- void LibRetro::SubmitAudio(const int16_t* data, size_t frames) {
-+#ifdef __EMSCRIPTEN__
-+    // GL port stage 17 diagnostic: drop all audio to test whether
-+    // frontend audio-sync waits are the missing frame time.
-+    (void)data;
-+    (void)frames;
-+    return;
-+#else
-     audio_batch_cb(data, frames);
-+#endif
- }
- 
- void retro_set_audio_sample(retro_audio_sample_t cb) {
 diff --git a/src/common/thread.cpp b/src/common/thread.cpp
 index cad2108..feedbdd 100644
 --- a/src/common/thread.cpp
